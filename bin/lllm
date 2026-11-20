@@ -1818,6 +1818,18 @@ def rank_models(write=True):
     return ranked, skipped
 
 
+def _md_table(header, rows, align):
+    """An aligned markdown table. align[i] is "<" (left) or ">" (right)."""
+    cells = [header] + rows
+    widths = [max(len(str(r[i])) for r in cells) for i in range(len(header))]
+
+    def line(r):
+        return "| " + " | ".join(f"{str(c):{a}{w}}" for c, a, w in zip(r, align, widths)) + " |"
+
+    sep = "|" + "|".join("-" * (w + 1) + ":" if a == ">" else "-" * (w + 2) for a, w in zip(align, widths)) + "|"
+    return [line(header), sep] + [line(r) for r in rows]
+
+
 def cmd_rank(args):
     ranked, skipped = rank_models(write=True)
     if "--json" in args:
@@ -1826,20 +1838,38 @@ def cmd_rank(args):
     if not ranked:
         print("no models to rank (lllm ls)")
         return
-    w = max(len(n) for n, _, _ in ranked)
-    print(f"{'#':>2}  {'SCORE':>5}  {'MODEL':<{w}}  {'SIZE':>7}  BASIS")
-    for i, (n, s, d) in enumerate(ranked, 1):
+    rows, failed, no_quiz, unmeasured = [], [], [], []
+    for i, (n, sc, d) in enumerate(ranked, 1):
         if d.get("failed"):
-            basis = "failed to load in its last benchmark"
+            quiz, speed = "failed", "-"
+            failed.append(n)
         elif d["measured"]:
-            basis = f"measured: quiz {d['quiz']}, {d['tps']} tok/s"
+            quiz, speed = d["quiz"], f"{d['tps']} tok/s"
         elif "tps" in d:
-            basis = f"speed measured ({d['tps']} tok/s), quality estimated; `lllm bench {n}` adds the quiz"
+            quiz, speed = "not run", f"{d['tps']} tok/s"
+            no_quiz.append(n)
         else:
-            basis = f"estimated from the file (~{d['tps_est']} tok/s); `lllm bench {n}` measures it"
-        print(f"{i:>2}  {s:>5}  {n:<{w}}  {d['size_gb']:>4.1f} GB  {basis}")
+            quiz, speed = "not run", f"~{d['tps_est']} tok/s"
+            unmeasured.append(n)
+        rows.append((i, n, quiz, speed, f"{d['size_gb']:.1f} GB", sc))
     for n in skipped:
-        print(f" -      -  {n:<{w}}  {'':>7}  not a chat model (drafter sidecar or unreadable)")
+        rows.append(("-", n, "-", "-", "-", "-"))
+    print("\n".join(_md_table(("#", "Model", "Quiz", "Speed", "Size", "Score"), rows,
+                              (">", "<", ">", ">", ">", ">"))))
+    notes = []
+    if no_quiz:
+        notes.append("Speed measured, quality estimated (no quiz yet); `lllm bench "
+                     + " ".join(no_quiz) + "` adds the quiz.")
+    if unmeasured:
+        notes.append("Estimated from the file (~ = estimated tok/s); `lllm bench "
+                     + " ".join(unmeasured) + "` measures it.")
+    if failed:
+        notes.append("Failed to load in its last benchmark: " + ", ".join(failed) + ".")
+    if skipped:
+        notes.append("Not a chat model (drafter sidecar or unreadable): " + ", ".join(skipped) + ".")
+    if notes:
+        print()
+        print("\n".join(notes))
     print(f"\nScore = {int(QUALITY_WEIGHT * 100)}% quality + {100 - int(QUALITY_WEIGHT * 100)}% speed. "
           "The panel lists models in this order.")
 
