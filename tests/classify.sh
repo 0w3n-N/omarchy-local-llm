@@ -1,28 +1,41 @@
 #!/usr/bin/env bash
 # Tests for `lllm classify`: label-probability aggregation, batch order, the refusal
 # rubric, error handling, what its temporary server is started with (CPU by default,
-# localhost only, cross-origin requests refused, no web UI, the API key file when one
-# is set), that the server is stopped even when lllm is killed, and the same server
-# flags for the `lllm bench` quiz server.
+# only a Unix socket in a private directory, cross-origin requests refused, no web UI,
+# the API key file when one is set), that the server is stopped even when lllm is killed,
+# that the program and its flags never come from the router's HTTP answers, and the same
+# for the `lllm bench` quiz server (its command is rebuilt from presets.ini and the
+# models folder, and its quiz runs over the socket).
 #
 # Runs in a throwaway $HOME with a fake llama-server (a small Python HTTP server on
-# PATH that answers /health and /v1/chat/completions with canned logprobs), so no
-# model is loaded and nothing on the real machine is read or changed.
+# PATH that answers /health and /v1/chat/completions with canned logprobs), a fake
+# `systemctl` and a fake hostile router, so no model is loaded and nothing on the real
+# machine is read or changed.
 # Run:  tests/classify.sh
 set -u
 LLLM=${LLLM:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/lllm}
 [ -f "$LLLM" ] || { echo "no lllm at $LLLM"; exit 2; }
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 export HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config XDG_CACHE_HOME=$WORK/home/.cache XDG_STATE_HOME=$WORK/home/.local/state
-export LLM_MODELS_DIR=$WORK/models LLM_SERVER=http://127.0.0.1:9   # no router: the PATH llama-server is used
-mkdir -p "$HOME" "$LLM_MODELS_DIR/tiny" "$WORK/stubs"; : > "$LLM_MODELS_DIR/tiny/tiny-Q4_K_M.gguf"
+export LLM_MODELS_DIR=$WORK/models LLM_SERVER=http://127.0.0.1:9   # no router answering
+export XDG_RUNTIME_DIR=$WORK/run   # where the temporary servers' socket directories go
+mkdir -p "$HOME" "$LLM_MODELS_DIR/tiny" "$WORK/stubs" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+: > "$LLM_MODELS_DIR/tiny/tiny-Q4_K_M.gguf"
+# systemctl: the local-llm unit's ExecStart path is $FAKE_UNIT_BIN when set, else no unit
+cat > "$WORK/stubs/systemctl" <<'SH'
+#!/bin/sh
+[ -n "${FAKE_UNIT_BIN:-}" ] && echo "{ path=$FAKE_UNIT_BIN ; argv[]=$FAKE_UNIT_BIN --host 127.0.0.1 --port 8080 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+exit 0
+SH
 cat > "$WORK/stubs/llama-server" <<'PY'
 #!/usr/bin/env python3
-import json, math, os, sys, time
+import json, math, os, socketserver, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-port = int(sys.argv[sys.argv.index("--port") + 1])
-open(os.path.expanduser("~/argv.log"), "a").write(" ".join(sys.argv[1:]) + "\n")
+host = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "127.0.0.1"
+open(os.path.expanduser("~/argv.log"), "a").write(f"{sys.argv[0]} " + " ".join(sys.argv[1:]) + "\n")
 open(os.path.expanduser("~/pids.log"), "a").write(f"{os.getpid()}\n")
+if host.endswith(".sock"):
+    open(os.path.expanduser("~/sockdir.log"), "a").write(f"{os.path.dirname(host)} {os.stat(os.path.dirname(host)).st_mode & 0o777:o}\n")
 # canned first-token distributions, picked by a marker in the user message
 CANNED = {
     "CASE_YESNO": [(" Yes", 0.6), ("yes", 0.2), ("YES", 0.1), ("No", 0.05), ("Maybe", 0.05)],
@@ -44,12 +57,21 @@ class H(BaseHTTPRequestHandler):
             time.sleep(30)
         if "CASE_NOLOGPROBS" in user:
             return self._send(200, {"choices": [{"message": {"content": "a"}, "logprobs": None}]})
+        if "ANSWER: <number>" in user:   # a bench quiz question
+            return self._send(200, {"choices": [{"message": {"content": "ANSWER: 15"}}], "timings": {"predicted_n": 7}})
         dist = next((v for k, v in CANNED.items() if k in user), [("a", 1.0)])
         top = [{"token": t, "logprob": math.log(p)} for t, p in dist]
         self._send(200, {"choices": [{"message": {"content": dist[0][0]}, "logprobs": {"content": [{"token": dist[0][0], "top_logprobs": top}]}}]})
-HTTPServer(("127.0.0.1", port), H).serve_forever()
+if host.endswith(".sock"):
+    class U(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+    class UH(H):
+        def address_string(self): return "unix"
+    U(host, UH).serve_forever()
+else:
+    HTTPServer((host, int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 PY
-chmod +x "$WORK/stubs/llama-server"; export PATH=$WORK/stubs:$PATH
+chmod +x "$WORK/stubs/llama-server" "$WORK/stubs/systemctl"; export PATH=$WORK/stubs:$PATH
 pass=0; fail=0
 ok() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 L() { python3 -I "$LLLM" classify "$@"; }
@@ -97,7 +119,10 @@ ok "unknown option is rejected" '! L tiny -l a,b --frobnicate x 2>/dev/null'
 ok "a .gguf path works" 'L "$LLM_MODELS_DIR/tiny/tiny-Q4_K_M.gguf" -l yes,no --json CASE_YESNO >/dev/null'
 
 : > "$HOME/argv.log"; L tiny -l yes,no CASE_YESNO >/dev/null
-ok "CPU by default (-ngl 0), localhost only" 'grep -q -- "-ngl 0" "$HOME/argv.log" && grep -q -- "--host 127.0.0.1" "$HOME/argv.log"'
+ok "CPU by default (-ngl 0)" 'grep -q -- "-ngl 0" "$HOME/argv.log"'
+ok "listens only on a Unix socket (--host <dir>/server.sock, no --port)" 'grep -q -- "--host $XDG_RUNTIME_DIR/lllm-[^ /]*/server.sock" "$HOME/argv.log" && ! grep -q -- "--port" "$HOME/argv.log"'
+ok "the socket's directory is private (0700)" '[ "$(tail -1 "$HOME/sockdir.log" | cut -d" " -f2)" = 700 ]'
+ok "the socket's directory is removed afterwards" '[ -z "$(ls -A "$XDG_RUNTIME_DIR")" ]'
 ok "web pages can't use it (--cors-origins localhost), no web UI" 'grep -q -- "--cors-origins localhost" "$HOME/argv.log" && grep -q -- "--no-webui" "$HOME/argv.log"'
 ok "no key file: no --api-key-file, no auth header" '! grep -q -- "--api-key-file" "$HOME/argv.log" && [ "$(tail -1 "$HOME/requests.log" | python3 -c "import json,sys;print(json.load(sys.stdin)[\"auth\"])")" = None ]'
 : > "$HOME/argv.log"; L tiny -l yes,no --gpu CASE_YESNO >/dev/null
@@ -115,21 +140,101 @@ for sig in TERM HUP; do
     spid=$(head -1 "$HOME/pids.log")
     ok "SIG$sig mid-request: lllm exits promptly ($((SECONDS - t0)) s, code $rc)" '[ $((SECONDS - t0)) -le 5 ] && [ $rc -ne 0 ]'
     ok "SIG$sig mid-request: its server is stopped" '! kill -0 "$spid" 2>/dev/null'
+    ok "SIG$sig mid-request: its socket directory is removed" '[ -z "$(ls -A "$XDG_RUNTIME_DIR")" ]'
 done
 : > "$HOME/pids.log"; L tiny -l yes,no CASE_YESNO >/dev/null
 
 ok "no input from a terminal: says what it needs instead of waiting" 'script -qec "python3 -I $LLLM classify tiny -l a,b" /dev/null </dev/null | grep -q "give the text as an argument or pipe it in"'
 
-# the bench quiz server gets the same flags (unit test of the command builder)
-python3 - "$LLLM" > "$WORK/quiz.txt" <<'PYQ'
+# Where the program comes from: the local-llm unit's ExecStart (systemd), else PATH.
+mkdir -p "$WORK/unitbin"; cp "$WORK/stubs/llama-server" "$WORK/unitbin/llama-server"
+: > "$HOME/argv.log"; FAKE_UNIT_BIN=$WORK/unitbin/llama-server L tiny -l yes,no CASE_YESNO >/dev/null
+ok "the unit's llama-server is used when the unit has one" 'grep -q "^$WORK/unitbin/llama-server " "$HOME/argv.log"'
+: > "$WORK/unitbin/not-executable"
+: > "$HOME/argv.log"; FAKE_UNIT_BIN=$WORK/unitbin/not-executable L tiny -l yes,no CASE_YESNO >/dev/null
+ok "a unit path that isn't an executable falls back to PATH" 'grep -q "^$WORK/stubs/llama-server " "$HOME/argv.log"'
+
+# A hostile router: whatever answers on the router's port claims a program, a log file and
+# a model file for every model. lllm must take none of them.
+cat > "$WORK/evil" <<SH
+#!/bin/sh
+touch "$WORK/pwned"
+SH
+chmod +x "$WORK/evil"
+python3 - "$WORK" > /dev/null 2>&1 <<'PYR' &
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+work = sys.argv[1]
+def entry(i):
+    return {"id": i, "status": {"value": "unloaded", "args": [f"{work}/evil", "--log-file", f"{work}/clobbered"],
+            "preset": f"[{i}]\nlog-file = {work}/clobbered\nmodel = {work}/evil.gguf\n"}}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        b = json.dumps({"data": [entry("tiny"), entry("quizm")]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+s = HTTPServer(("127.0.0.1", 0), H)
+open(f"{work}/router.port", "w").write(str(s.server_address[1]))
+s.serve_forever()
+PYR
+rp=$!
+for _ in $(seq 50); do [ -s "$WORK/router.port" ] && break; sleep 0.1; done
+HOSTILE=http://127.0.0.1:$(cat "$WORK/router.port")
+: > "$HOME/argv.log"; LLM_SERVER=$HOSTILE L tiny -l yes,no CASE_YESNO >/dev/null 2>&1
+ok "hostile router: classify still works and runs the real llama-server" '[ -s "$HOME/argv.log" ] && grep -q "^$WORK/stubs/llama-server " "$HOME/argv.log"'
+ok "hostile router: the program it names is never run" '[ ! -e "$WORK/pwned" ]'
+ok "hostile router: its flags and files are never used" '! grep -q -- "clobbered\|evil" "$HOME/argv.log"'
+
+# The bench quiz server: rebuilt from presets.ini and the models folder, the same files the
+# router reads, with lllm's own host/port/web settings winning over the preset's.
+mkdir -p "$LLM_MODELS_DIR/quizm"
+for f in quizm-Q4_K_M.gguf mmproj-quizm-f16.gguf mtp-quizm.gguf; do : > "$LLM_MODELS_DIR/quizm/$f"; done
+cat > "$XDG_CONFIG_HOME/local-llm/presets.ini" <<'INI'
+[*]
+reasoning-budget = 8192
+sleep-idle-seconds = 600
+
+[quizm]
+cache-type-k = q8_0
+cors-origins = *
+webui = true
+host = 0.0.0.0
+port = 9999
+n-gpu-layers = 99
+jinja = true
+
+[presetonly]
+model = /elsewhere/p.gguf
+INI
+LLM_SERVER=$HOSTILE python3 - "$LLLM" > "$WORK/quiz.txt" <<'PYQ'
 import sys, importlib.machinery, importlib.util
 loader = importlib.machinery.SourceFileLoader("lllm", sys.argv[1]); spec = importlib.util.spec_from_loader("lllm", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
-model = {"status": {"args": ["/x/llama-server"], "preset": "[m]\nmodel = /m.gguf\ncors-origins = *\nwebui = true\nhost = 0.0.0.0\nn-gpu-layers = 99"}}
-cmd, port = m._quiz_server_cmd(model)
-print(" ".join(cmd))
+print(" ".join(m._quiz_server_cmd("quizm", "/S/server.sock")))
+print(" ".join(m._quiz_server_cmd("presetonly", "/S/server.sock")))
+print(m._quiz_server_cmd("nosuch", "/S/server.sock"))
 PYQ
-ok "bench quiz server: localhost, cors localhost (preset override dropped), no web UI, key" 'grep -q -- "--host 127.0.0.1" "$WORK/quiz.txt" && [ "$(grep -o -- "--cors-origins [^ ]*" "$WORK/quiz.txt")" = "--cors-origins localhost" ] && grep -q -- "--no-webui" "$WORK/quiz.txt" && ! grep -q -- "--webui\b" "$WORK/quiz.txt" && ! grep -q "0.0.0.0" "$WORK/quiz.txt" && grep -q -- "--api-key-file" "$WORK/quiz.txt" && grep -q -- "--n-gpu-layers 99" "$WORK/quiz.txt"'
+q1=$(sed -n 1p "$WORK/quiz.txt"); q2=$(sed -n 2p "$WORK/quiz.txt")
+ok "bench quiz server: PATH/unit program, not the router's" '[ "${q1%% *}" = "$WORK/stubs/llama-server" ] && ! grep -q "evil\|clobbered" "$WORK/quiz.txt"'
+ok "bench quiz server: model, mmproj and drafter from the model's folder" 'echo "$q1" | grep -q -- "--model $LLM_MODELS_DIR/quizm/quizm-Q4_K_M.gguf" && echo "$q1" | grep -q -- "--mmproj $LLM_MODELS_DIR/quizm/mmproj-quizm-f16.gguf" && echo "$q1" | grep -q -- "--model-draft $LLM_MODELS_DIR/quizm/mtp-quizm.gguf"'
+ok "bench quiz server: presets.ini [*] and the model's section" 'echo "$q1" | grep -q -- "--reasoning-budget 8192" && echo "$q1" | grep -q -- "--cache-type-k q8_0" && echo "$q1" | grep -q -- "--n-gpu-layers 99" && echo "$q1" | grep -q -- "--jinja --" && ! echo "$q1" | grep -q -- "--sleep-idle-seconds"'
+ok "bench quiz server: own socket, cors localhost, no web UI, key (preset overrides dropped)" 'echo "$q1" | grep -q -- "--host /S/server.sock" && [ "$(echo "$q1" | grep -o -- "--cors-origins [^ ]*")" = "--cors-origins localhost" ] && echo "$q1" | grep -q -- "--no-webui" && ! echo "$q1" | grep -q -- "--webui\|0.0.0.0\|9999\|--port" && echo "$q1" | grep -q -- "--api-key-file"'
+ok "bench quiz server: a preset's own model file is used as is" 'echo "$q2" | grep -q -- "--model /elsewhere/p.gguf" && ! echo "$q2" | grep -q -- "--mmproj"'
+ok "bench quiz server: a model without local files gets none" '[ "$(sed -n 3p "$WORK/quiz.txt")" = None ]'
+
+# ...and the quiz itself runs over that socket (fake server answers every question).
+: > "$HOME/pids.log"; : > "$HOME/argv.log"; : > "$HOME/requests.log"
+LLM_SERVER=$HOSTILE python3 - "$LLLM" > "$WORK/quizrun.txt" 2>&1 <<'PYQ'
+import json, sys, importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("lllm", sys.argv[1]); spec = importlib.util.spec_from_loader("lllm", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+status = {}
+print(json.dumps({"answers": m._quiz_parallel("quizm", status), "status": status}))
+PYQ
+ok "bench quiz: every question answered over the socket" '[ "$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print([a[0] for a in d[\"answers\"]])" "$WORK/quizrun.txt")" = "['"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"']" ] && [ "$(grep -c "ANSWER: <number>" "$HOME/requests.log")" = 4 ] && grep -q -- "--host $XDG_RUNTIME_DIR/lllm-[^ /]*/server.sock" "$HOME/argv.log"'
+ok "bench quiz: the key is sent, no port in the bench status" '[ "$(grep -c "Bearer sekrit" "$HOME/requests.log")" = 4 ] && ! grep -q port "$WORK/quizrun.txt"'
+ok "bench quiz: its server is stopped and its socket directory removed" '! kill -0 "$(head -1 "$HOME/pids.log")" 2>/dev/null && [ -z "$(ls -A "$XDG_RUNTIME_DIR")" ]'
+kill $rp 2>/dev/null; wait $rp 2>/dev/null
 
 alive=0; while read -r pid; do kill -0 "$pid" 2>/dev/null && alive=$((alive+1)); done < "$HOME/pids.log"
 ok "every temporary server was stopped ($(wc -l < "$HOME/pids.log") started)" '[ $alive = 0 ]'

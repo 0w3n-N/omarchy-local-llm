@@ -10,14 +10,17 @@ keeps one in VRAM at a time, and sleeps idle models (see presets.ini).
 Part of https://github.com/0w3n-N/omarchy-local-llm (MIT).
 """
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -1896,22 +1899,77 @@ def _write_status(status):
         pass
 
 
-def _free_port():
-    import socket
+def _server_binary():
+    """The llama-server that the local-llm unit runs (it may be a newer build than the one on
+    PATH), read from systemd's view of the unit, so drop-ins count. Never taken from an HTTP
+    answer: whatever answers on the router's port must not choose a program for lllm to run."""
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", "-p", "ExecStart", "--value", UNIT],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"\bpath=(/.+?) ; argv\[\]=", out)
+        if m and os.path.isfile(m[1]) and os.access(m[1], os.X_OK):
+            return m[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return shutil.which("llama-server")
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+
+def _side_socket_dir():
+    """A new private directory for a temporary server's Unix socket. mkdtemp creates it
+    atomically with mode 0700, so no other user can listen there first or connect to it.
+    (A free TCP port, by contrast, could be taken by any local process between lllm picking
+    it and llama-server binding it, and would then get the API key and the prompts.)"""
+    run = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(tempfile.mkdtemp(prefix="lllm-", dir=run if run and os.path.isdir(run) else None))
 
 
-def _side_server_flags():
-    """Flags for every temporary llama-server lllm starts (bench quiz, classify), matching the
-    router: localhost only, cross-origin requests from web pages refused, no web UI, and the
+def _side_server_flags(sock):
+    """Flags for every temporary llama-server lllm starts (bench quiz, classify): listen only
+    on `sock` in a private directory, refuse cross-origin requests, no web UI, and require the
     API key whenever one is set. No keyless or open side door next to a locked router."""
-    flags = ["--host", "127.0.0.1", "--cors-origins", "localhost", "--no-webui"]
+    flags = ["--host", str(sock), "--cors-origins", "localhost", "--no-webui"]
     if KEY_FILE.exists():
         flags += ["--api-key-file", str(KEY_FILE)]
     return flags
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = str(path)
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            s.connect(self.unix_path)
+        except OSError:
+            s.close()
+            raise
+        self.sock = s
+
+
+def _side_json(sock, path, body=None, timeout=5):
+    """GET `path` (POST `body` as JSON when given) on a temporary server's Unix socket and
+    return the parsed answer. Raises OSError when nothing listens yet, on a status other than
+    200 (503 while the model loads) and on a malformed answer; ValueError on bad JSON."""
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    key = api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    conn = _UnixHTTPConnection(sock, timeout)
+    try:
+        conn.request("GET" if body is None else "POST", path,
+                     None if body is None else json.dumps(body).encode(), headers)
+        r = conn.getresponse()
+        data = r.read()
+    except http.client.HTTPException as e:
+        raise OSError(f"bad HTTP answer: {e!r}") from None
+    finally:
+        conn.close()
+    if r.status != 200:
+        raise OSError(f"HTTP {r.status}: {data[:200].decode(errors='replace')}")
+    return json.loads(data)
 
 
 def _exit_on_hangup():
@@ -1929,82 +1987,91 @@ def _exit_on_hangup():
     return lambda: [signal.signal(sig, h) for sig, h in old.items()]
 
 
-def _quiz_server_cmd(model):
-    """llama-server argv for a temporary copy of a router model with one slot per quiz
-    question, built from the router's own resolved preset (model, drafter, cache types…)."""
-    binary = (model["status"].get("args") or [shutil.which("llama-server")])[0]
+def _model_settings(name):
+    """The settings the router gives model `name`, rebuilt from the same local files it reads:
+    presets.ini ([*], then the model's own section) and, unless the preset names a `model`
+    file, the files it picks from the model's folder (model, mmproj, drafter). Not taken from
+    the router's HTTP answers, which would let whatever answers there choose files and flags.
+    None when the model has no local files."""
+    settings = _preset(name)
+    if "model" not in settings:
+        path = local_models().get(name)
+        if path is None:
+            return None
+        try:
+            main, mmproj, drafts, _ = _model_files(path)
+        except (OSError, ValueError):
+            return None
+        settings["model"] = str(main)
+        if mmproj:
+            settings.setdefault("mmproj", str(mmproj))
+        if drafts:
+            settings.setdefault("model-draft", str(drafts[0]))
+    return settings
+
+
+# set by lllm itself for the temporary server, or router-only
+QUIZ_OWN_KEYS = {"port", "host", "parallel", "ctx-size", "alias", "sleep-idle-seconds", "api-key", "api-key-file",
+                 "cors-origins", "webui", "no-webui", "ui", "no-ui"}
+
+
+def _quiz_server_cmd(name, sock):
+    """llama-server argv for a temporary copy of router model `name` with one slot per quiz
+    question and the model's own settings (files, drafter, cache types…), listening on `sock`.
+    None when the model has no local files or there is no llama-server."""
+    binary = _server_binary()
+    settings = _model_settings(name)
+    if not binary or settings is None:
+        return None
     cmd = [binary]
-    for line in (model["status"].get("preset") or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith(("[", ";", "#")) or "=" not in line:
-            continue
-        key, val = (x.strip() for x in line.split("=", 1))
-        if key in ("port", "host", "parallel", "ctx-size", "alias", "sleep-idle-seconds", "api-key", "api-key-file",
-                   "cors-origins", "webui", "no-webui"):
-            continue
-        cmd += [f"--{key}"] if val.lower() == "true" else [f"--{key}", val]
-    port = _free_port()
-    cmd += ["--port", str(port), "--parallel", str(QUIZ_SLOTS), "--ctx-size", str(QUIZ_SLOTS * QUIZ_SLOT_CTX),
-            *_side_server_flags()]
-    return cmd, port
+    for key, val in settings.items():
+        if key not in QUIZ_OWN_KEYS:
+            cmd += [f"--{key}"] if val.lower() == "true" else [f"--{key}", val]
+    return cmd + ["--parallel", str(QUIZ_SLOTS), "--ctx-size", str(QUIZ_SLOTS * QUIZ_SLOT_CTX),
+                  *_side_server_flags(sock)]
 
 
-def _post_json(url, body, timeout):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    key = api_key()
-    if key:
-        req.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
-
-
-def _get_json(url, timeout=5):
-    req = urllib.request.Request(url)
-    key = api_key()
-    if key:
-        req.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
-
-
-def _quiz_parallel(model, status, single_tps=0):
+def _quiz_parallel(name, status, single_tps=0):
     """All quiz questions at once on a temporary server (one slot each). Returns
     [(answer_text, tokens)], or None when that server can't start or turns out no
     faster than one sequence at a time (the caller then asks one by one)."""
     import threading
 
-    cmd, port = _quiz_server_cmd(model)
-    log = RANK_FILE.parent / "bench-server.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
+    sock_dir = _side_socket_dir()
+    sock = sock_dir / "server.sock"
+    proc = None
     restore_signals = _exit_on_hangup()
-    with open(log, "w") as lf:
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        base = f"http://127.0.0.1:{port}"
+        cmd = _quiz_server_cmd(name, sock)
+        if cmd is None:
+            return None
+        log = RANK_FILE.parent / "bench-server.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
         for _ in range(900):   # big models can take minutes to load
             if proc.poll() is not None:
                 return None
             try:
-                with urllib.request.urlopen(base + "/health", timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except (urllib.error.URLError, OSError):
+                _side_json(sock, "/health", timeout=2)
+                break
+            except (OSError, ValueError):
                 pass
             time.sleep(1)
         else:
             return None
-        status.update(step="quiz", port=port)
+        status.update(step="quiz")
         _write_status(status)
         results = [None] * len(QUIZ)
 
         def ask(i, q):
             try:
-                r = _post_json(base + "/v1/chat/completions", {
+                r = _side_json(sock, "/v1/chat/completions", {
                     "messages": [{"role": "user", "content": q + QUIZ_SUFFIX}], "max_tokens": QUIZ_MAX_TOKENS,
                     "temperature": 0.6, "top_p": 0.95, "seed": 42,
                     "chat_template_kwargs": {"enable_thinking": True}}, timeout=3600)
                 results[i] = (r["choices"][0]["message"].get("content") or "", r.get("timings", {}).get("predicted_n", 0))
-            except (urllib.error.URLError, OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, IndexError, TypeError):
                 results[i] = ("", 0)
 
         threads = [threading.Thread(target=ask, args=(i, q)) for i, (q, _) in enumerate(QUIZ)]
@@ -2019,11 +2086,11 @@ def _quiz_parallel(model, status, single_tps=0):
                 time.sleep(1)
             if any(t.is_alive() for t in threads):
                 try:
-                    slots = _get_json(base + "/slots")
+                    slots = _side_json(sock, "/slots")
                     decoded = sum((s.get("next_token") or [{}])[0].get("n_decoded", 0)
                                   for s in slots if s.get("is_processing"))
                     rate = decoded / (time.time() - t0)
-                except (urllib.error.URLError, OSError, ValueError):
+                except (OSError, ValueError, TypeError, AttributeError, IndexError):
                     rate = None
                 if rate is not None and rate < 1.2 * single_tps:
                     status["parallel_rate"] = round(rate, 1)
@@ -2035,13 +2102,14 @@ def _quiz_parallel(model, status, single_tps=0):
             t.join()
         return results
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         restore_signals()
-        status.pop("port", None)
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def _gpu_used():
@@ -2115,10 +2183,10 @@ def bench_one(name, status, quick=False, say=print):
         say(f"  quiz ({len(QUIZ)} questions at once)…")
         status["step"] = "quiz-loading"
         _write_status(status)
-        answers = _quiz_parallel(model, status, res["gen_tps"]) if model else None
+        answers = _quiz_parallel(name, status, res["gen_tps"]) if model else None
         if answers is None and model and "parallel_rate" not in status:
             _wait_vram_settled()   # it died starting up (VRAM not back yet?): one more try
-            answers = _quiz_parallel(model, status, res["gen_tps"])
+            answers = _quiz_parallel(name, status, res["gen_tps"])
         res["quiz_mode"] = "parallel"
         if answers is None:   # no faster (or no) multi-slot copy: ask through the router, one by one
             slow = status.pop("parallel_rate", None)
@@ -2238,18 +2306,6 @@ REFUSAL_LABELS = ["C", "P", "D", "R", "I"]
 CLASSIFY_SLOTS, CLASSIFY_SLOT_CTX = 4, 8192
 
 
-def _server_binary():
-    """The llama-server the router runs (it may be a newer build than the one on PATH)."""
-    try:
-        for m in api("/models", timeout=1)["data"]:
-            args = m.get("status", {}).get("args")
-            if args:
-                return args[0]
-    except (urllib.error.URLError, OSError, ValueError, KeyError):
-        pass
-    return shutil.which("llama-server")
-
-
 def _classify_model_file(name):
     p = Path(name).expanduser()
     if p.suffix == ".gguf" and p.is_file():
@@ -2279,9 +2335,9 @@ def label_probs(top, labels):
     return probs, total
 
 
-def _classify_one(base, system, user, labels):
+def _classify_one(sock, system, user, labels):
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}]
-    r = _post_json(f"{base}/v1/chat/completions", {
+    r = _side_json(sock, "/v1/chat/completions", {
         "messages": msgs, "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20,
         "chat_template_kwargs": {"enable_thinking": False}}, timeout=600)
     content = (r["choices"][0].get("logprobs") or {}).get("content") or []
@@ -2382,13 +2438,14 @@ def cmd_classify(args):
     binary = _server_binary()
     if not binary:
         die("llama-server not found (lllm setup)")
-    port = _free_port()
-    cmd = [binary, "-m", str(gguf), "--port", str(port), "--jinja", "--parallel", str(CLASSIFY_SLOTS),
-           "--ctx-size", str(CLASSIFY_SLOTS * CLASSIFY_SLOT_CTX), "-ngl", "99" if gpu else "0", *_side_server_flags()]
     log = RANK_FILE.parent / "classify-server.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    base = f"http://127.0.0.1:{port}"
     import concurrent.futures as cf
+
+    sock_dir = _side_socket_dir()
+    sock = sock_dir / "server.sock"
+    cmd = [binary, "-m", str(gguf), "--jinja", "--parallel", str(CLASSIFY_SLOTS),
+           "--ctx-size", str(CLASSIFY_SLOTS * CLASSIFY_SLOT_CTX), "-ngl", "99" if gpu else "0", *_side_server_flags(sock)]
 
     proc = pool = None
     restore_signals = _exit_on_hangup()
@@ -2399,14 +2456,14 @@ def cmd_classify(args):
             if proc.poll() is not None:
                 die(f"llama-server exited while loading {gguf.name} (see {log})")
             try:
-                _get_json(f"{base}/health", timeout=1)
+                _side_json(sock, "/health", timeout=1)
                 break
-            except (urllib.error.URLError, OSError, ValueError):
+            except (OSError, ValueError):
                 time.sleep(0.2)
         else:
             die(f"llama-server did not come up (see {log})")
         pool = cf.ThreadPoolExecutor(CLASSIFY_SLOTS)
-        results = list(pool.map(lambda x: _classify_one(base, system, x[1], labels), items))
+        results = list(pool.map(lambda x: _classify_one(sock, system, x[1], labels), items))
     except (OSError, RuntimeError, KeyError, IndexError, ValueError) as e:
         die(f"classification failed: {e}")
     finally:
@@ -2420,6 +2477,7 @@ def cmd_classify(args):
         if pool:
             pool.shutdown(wait=False, cancel_futures=True)
         restore_signals()
+        shutil.rmtree(sock_dir, ignore_errors=True)
     for (obj, _), (probs, mass) in zip(items, results):
         best = max(probs, key=probs.get)
         out = {"label": best, "probs": {k: round(v, 4) for k, v in probs.items()}, "label_mass": round(mass, 4)}
