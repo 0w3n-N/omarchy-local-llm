@@ -2010,9 +2010,10 @@ def _model_settings(name):
     return settings
 
 
-# set by lllm itself for the temporary server, or router-only
+# set by lllm itself for the temporary server, or router-only (server-bin chooses the program, it is not a flag)
 QUIZ_OWN_KEYS = {"port", "host", "parallel", "ctx-size", "alias", "sleep-idle-seconds", "api-key", "api-key-file",
-                 "cors-origins", "webui", "no-webui", "ui", "no-ui"}
+                 "cors-origins", "webui", "no-webui", "ui", "no-ui", "server-bin", "load-on-startup", "stop-timeout",
+                 "dedup-cache-models"}
 
 
 def _quiz_server_cmd(name, sock):
@@ -2021,7 +2022,14 @@ def _quiz_server_cmd(name, sock):
     None when the model has no local files or there is no llama-server."""
     binary = _server_binary()
     settings = _model_settings(name)
-    if not binary or settings is None:
+    if settings is None:
+        return None
+    # `server-bin` (local router patch): the router starts this model with another llama-server
+    # build, e.g. a fork whose kernels the unit's build lacks; it comes from presets.ini only
+    own = os.path.expanduser(settings.get("server-bin", ""))
+    if own and os.path.isabs(own) and os.path.isfile(own) and os.access(own, os.X_OK):
+        binary = own
+    if not binary:
         return None
     cmd = [binary]
     for key, val in settings.items():

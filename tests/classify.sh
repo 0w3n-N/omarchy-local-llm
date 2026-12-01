@@ -205,7 +205,18 @@ jinja = true
 
 [presetonly]
 model = /elsewhere/p.gguf
+
+[forkbin]
+model = /elsewhere/f.gguf
+server-bin = $WORK/stubs/fork-server
+stop-timeout = 5
+
+[badbin]
+model = /elsewhere/b.gguf
+server-bin = /nonexistent/llama-server
 INI
+sed -i "s|\$WORK|$WORK|" "$XDG_CONFIG_HOME/local-llm/presets.ini"
+printf '#!/bin/sh\n' > "$WORK/stubs/fork-server"; chmod +x "$WORK/stubs/fork-server"
 LLM_SERVER=$HOSTILE python3 - "$LLLM" > "$WORK/quiz.txt" <<'PYQ'
 import sys, importlib.machinery, importlib.util
 loader = importlib.machinery.SourceFileLoader("lllm", sys.argv[1]); spec = importlib.util.spec_from_loader("lllm", loader)
@@ -213,6 +224,8 @@ m = importlib.util.module_from_spec(spec); loader.exec_module(m)
 print(" ".join(m._quiz_server_cmd("quizm", "/S/server.sock")))
 print(" ".join(m._quiz_server_cmd("presetonly", "/S/server.sock")))
 print(m._quiz_server_cmd("nosuch", "/S/server.sock"))
+print(" ".join(m._quiz_server_cmd("forkbin", "/S/server.sock")))
+print(" ".join(m._quiz_server_cmd("badbin", "/S/server.sock")))
 PYQ
 q1=$(sed -n 1p "$WORK/quiz.txt"); q2=$(sed -n 2p "$WORK/quiz.txt")
 ok "bench quiz server: PATH/unit program, not the router's" '[ "${q1%% *}" = "$WORK/stubs/llama-server" ] && ! grep -q "evil\|clobbered" "$WORK/quiz.txt"'
@@ -221,6 +234,9 @@ ok "bench quiz server: presets.ini [*] and the model's section" 'echo "$q1" | gr
 ok "bench quiz server: own socket, cors localhost, no web UI, key (preset overrides dropped)" 'echo "$q1" | grep -q -- "--host /S/server.sock" && [ "$(echo "$q1" | grep -o -- "--cors-origins [^ ]*")" = "--cors-origins localhost" ] && echo "$q1" | grep -q -- "--no-webui" && ! echo "$q1" | grep -q -- "--webui\|0.0.0.0\|9999\|--port" && echo "$q1" | grep -q -- "--api-key-file"'
 ok "bench quiz server: a preset's own model file is used as is" 'echo "$q2" | grep -q -- "--model /elsewhere/p.gguf" && ! echo "$q2" | grep -q -- "--mmproj"'
 ok "bench quiz server: a model without local files gets none" '[ "$(sed -n 3p "$WORK/quiz.txt")" = None ]'
+q4=$(sed -n 4p "$WORK/quiz.txt"); q5=$(sed -n 5p "$WORK/quiz.txt")
+ok "bench quiz server: a preset's server-bin is the program, never a flag" '[ "${q4%% *}" = "$WORK/stubs/fork-server" ] && ! echo "$q4" | grep -q -- "--server-bin\|--stop-timeout"'
+ok "bench quiz server: a missing server-bin falls back to the unit's program" '[ "${q5%% *}" = "$WORK/stubs/llama-server" ] && ! echo "$q5" | grep -q -- "--server-bin"'
 
 # ...and the quiz itself runs over that socket (fake server answers every question).
 : > "$HOME/pids.log"; : > "$HOME/argv.log"; : > "$HOME/requests.log"
