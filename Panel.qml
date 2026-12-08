@@ -311,8 +311,24 @@ Panel {
     id: barIcon
     x: Math.round((button.width - width) / 2 * dpr) / dpr
     y: Math.round((button.height - height) / 2 * dpr) / dpr
-    diamond: Style.bar.iconCanvas + 2
-    grid: 4
+    // Cells sit on whole screen pixels, so only a few sizes exist: pick the
+    // grid (4 or 5) and step whose diamond comes closest to 1.15x the bar's
+    // icon size, which matches a square glyph's weight (the tips are thin).
+    readonly property var fit: {
+      var target = Style.bar.iconSize * 1.15 * dpr
+      var best = null
+      for (var g = 4; g <= 5; g++) {
+        var span = (g - 1) * 2 + 2 / (1 + gapRatio)
+        for (var h = 2; h <= 12; h++) {
+          var extent = 2 * (g - 1) * h + Math.max(2, Math.round(2 * h / (1 + gapRatio)))
+          var off = Math.abs(extent - target)
+          if (!best || off < best.off - 0.01) best = { grid: g, diamond: (h + 0.3) * span / dpr, off: off }
+        }
+      }
+      return best
+    }
+    grid: fit.grid
+    diamond: fit.diamond
     scale: button.pressScale
     opacity: button.opacity
     color: root.barForeground
