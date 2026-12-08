@@ -50,12 +50,13 @@ Panel {
     return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(v) ? v : fallback
   }
   // Gradient low -> mid -> high (violet -> periwinkle -> cyan on most themes).
-  // "Card nearly full" has a colour of its own: yellow stands out on pink and
-  // purple themes where red blends in.
+  // "Card nearly full" lifts the cool end to its brightest (bright cyan, else a
+  // lightened high colour), so the gauge stays in one cool family beside the
+  // bar colour instead of switching to a warm hue.
   readonly property color gaugeColor: hexOr(themeScope.ch3, hexOr(themeColors.blue, Commons.Color.accent))
   readonly property color gaugeMid: hexOr(themeColors.blue, hexOr(themeColors.bright_blue, gaugeColor))
   readonly property color gaugeHigh: hexOr(themeScope.ch2, hexOr(themeColors.cyan, gaugeMid))
-  readonly property color warnColor: hexOr(themeScope.ch4, hexOr(themeColors.yellow, hexOr(themeScope.orange, hexOr(themeColors.orange, Commons.Color.urgent))))
+  readonly property color warnColor: hexOr(themeColors.bright_cyan, Qt.lighter(gaugeHigh, 1.35))
   // The gauge colour for a share of VRAM (what the icon's tip shows).
   function vramColor(frac) {
     var f = Math.max(0, Math.min(1, frac))

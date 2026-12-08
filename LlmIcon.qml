@@ -2,32 +2,33 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-// A square matrix split on its diagonal into two triangles, turned 45° so it
-// stands as a diamond: the diagonal runs across its middle, the attention mask
-// is the lower half and the VRAM gauge the upper half.
+// A square matrix split on its diagonal, stood on its corner as a diamond: the
+// diagonal runs level across the middle, the attention mask is the lower half
+// and the VRAM gauge the upper half. Every cell is always drawn, lit or as a
+// faint slot of the same shape, so the diamond keeps its outline in every
+// state, and everything that moves does so in mirrored pairs, row by row, so
+// the icon stays symmetric.
 //
-// Lower half (incl. the diagonal), bar colour — the causal attention mask
-// every decoder-only transformer uses so token i only sees tokens 0..i. It acts
-// out what the local model is doing:
-//   stopped  — empty matrix, faint dots only
-//   idle     — just the diagonal: each token attends only to itself
-//   loading  — mask cells fill in raster order as weights stream into VRAM
-//   ready    — the full causal triangle
-//   asleep   — the triangle contracts to points (weights freed)
-//   thinking — autoregressive decode: the query row walks down the mask, its
-//              attention weights flickering, rows above settled, rows below
-//              still masked
+// Lower half (the middle row and below), bar colour: the causal attention mask
+// every decoder-only transformer uses, so token i only sees tokens 0..i. Its
+// rows count down from the middle line to the bottom tip.
+//   stopped  — faint slots only
+//   idle     — the middle row (the diagonal: each token sees only itself)
+//   loading  — rows light up from the middle down as weights stream into
+//              VRAM, then drain the same way, over and over
+//   ready    — the full lower half
+//   asleep   — the half dims and its cells draw in (weights freed)
+//   thinking — autoregressive decode: a lit row walks down, its attention
+//              weights flickering (mirrored), rows above settled, rows below dim
 //
-// Upper half — the triangle a causal mask hides, used as a VRAM gauge: the
-// share of the card the model is holding. It fills upward from the middle
-// line to the top tip, its cells splitting the card evenly (6 on a 4x4 grid, each
-// a sixth of the card; a partial cell is drawn smaller), and drains when the
-// model sleeps or unloads. Each cell has its own colour on a low -> mid -> high
-// gradient in fill order, so the colour at the tip says how full the card is
-// as well as the count does. A soft glow travels through the filled cells now
-// and then (and sweeps to the new level when it changes) without ever dimming
-// them, so the amount stays readable. When the whole card is nearly full,
-// every filled cell takes the warning colour and the glow quickens.
+// Upper half — the half a causal mask hides, used as a VRAM gauge: the share of
+// the card the model holds. It fills row by row upward from the middle line,
+// each row from its centre outward in mirrored pairs; a partly filled pair is
+// drawn smaller. Cells take a low -> mid -> high gradient in fill order, so
+// the colour at the top says how full the card is as well as the count does.
+// A soft glow runs through the filled cells now and then (and right away when
+// the level changes). When the whole card is nearly full, every filled cell
+// takes the warning colour and the glow quickens.
 Item {
   id: root
 
@@ -35,10 +36,10 @@ Item {
   property color color: Commons.Color.foreground
   property string mode: "ready"
   property int grid: 4
-  property color gaugeLow: Commons.Color.accent      // first cell
+  property color gaugeLow: Commons.Color.accent      // first cells to fill
   property color gaugeMid: gaugeLow                   // middle of the gradient
   property color gaugeHigh: Commons.Color.accent      // top tip
-  property color gaugeWarn: Commons.Color.urgent      // every filled cell while the card is nearly full
+  property color gaugeWarn: Qt.lighter(gaugeHigh, 1.35) // every filled cell while the card is nearly full
   property real gauge: 0          // 0..1 share of VRAM held by the model
   property bool warn: false       // whole GPU nearly full
   property real wave: -1          // glow position, 0..1 while a sweep runs
@@ -47,44 +48,79 @@ Item {
   // With animations off Style.duration() is 0: show still frames, never loop.
   readonly property bool animate: Style.duration(100) > 0
 
-  readonly property real gapRatio: 0.38
+  // Space between cells as a share of a cell.
+  readonly property real gapRatio: 0.34
   // The diamond's width and height, a little past iconSize: its corners are
   // empty, so it reads the size a square of iconSize would.
-  readonly property real diamond: iconSize * 1.26
-  readonly property real side: diamond / Math.SQRT2
-  readonly property real cell: side / (grid + (grid - 1) * gapRatio)
-  readonly property real pitch: cell * (1 + gapRatio)
-  readonly property int lowerCount: grid * (grid + 1) / 2
-  readonly property int upperCount: grid * (grid - 1) / 2
+  readonly property real diamond: iconSize * 1.2
+
+  // Lit and slot looks: [opacity, scale].
+  readonly property var lit: [1, 1]
+  readonly property var slot: [0.3, 0.78]
 
   property int step: 0
-  property var weights: []
+  property var weights: []      // per lower cell while thinking, mirrored pairs alike
 
   width: iconSize
   height: iconSize
   implicitWidth: iconSize
   implicitHeight: iconSize
 
-  function rerollRow(row) {
-    // Random attention weights for one query row, max-normalised so the
-    // strongest key is always fully lit (like a softmax peak).
-    var w = weights.slice()
-    if (w.length !== grid * grid) { w = []; for (var k = 0; k < grid * grid; k++) w.push(0.6) }
-    var peak = 0
-    var raw = []
-    for (var c = 0; c <= row; c++) { var v = 0.15 + Math.pow(Math.random(), 1.6); raw.push(v); peak = Math.max(peak, v) }
-    for (c = 0; c <= row; c++) w[row * grid + c] = 0.3 + 0.7 * raw[c] / peak
-    weights = w
+  // ---- geometry: cell (r, c) of the grid sits at
+  //   x = (r + c - (grid - 1)) * half,  y = (r - c) * half
+  // from the centre (y grows down), each cell a square turned 45°. half and a
+  // cell's width are whole device pixels and the centre is snapped, so every
+  // cell lands on the same sub-pixel phase and they all render alike.
+  readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+  readonly property real spanCells: (grid - 1) * 2 + 2 / (1 + gapRatio)   // diamond width in halves
+  readonly property int halfPx: Math.max(1, Math.round(diamond * dpr / spanCells))
+  readonly property real half: halfPx / dpr
+  // a cell's width (its diagonal), whole pixels; an odd width centres on a
+  // pixel's middle and an even one on its edge (see matrix.cx), so it's crisp
+  readonly property int cellWPx: Math.max(2, Math.round(2 * halfPx / (1 + gapRatio)))
+  readonly property real cellSide: cellWPx / dpr / Math.SQRT2
+
+  // Mirror of a cell across the vertical axis.
+  function mirrorOf(r, c) { return [grid - 1 - c, grid - 1 - r] }
+
+  // ---- the gauge's fill order: bands b = c - r (1 nearest the middle line),
+  // inside a band pairs of mirrored cells from the centre outward. Each unit
+  // is one pair (or the lone centre cell) and fills as one.
+  readonly property var gaugeUnits: {
+    var units = []
+    var at = 0
+    for (var b = 1; b < grid; b++) {
+      var n = grid - b              // cells in the band, r = 0 .. n-1
+      var mid = (n - 1) / 2
+      var order = []
+      for (var r = 0; r < n; r++) order.push(r)
+      order.sort(function(a, z) { return Math.abs(a - mid) - Math.abs(z - mid) || a - z })
+      var seen = {}
+      for (var k = 0; k < order.length; k++) {
+        var rr = order[k]
+        if (seen[rr]) continue
+        var cells = [rr * grid + rr + b]
+        var mr = n - 1 - rr
+        seen[rr] = true
+        if (mr !== rr) { cells.push(mr * grid + mr + b); seen[mr] = true }
+        units.push({ cells: cells, start: at })
+        at += cells.length
+      }
+    }
+    return units
   }
-
-  // Raster index of a lower-triangle cell (0 .. lowerCount-1).
-  function lowerIndex(r, c) { return r * (r + 1) / 2 + c }
-
-  // Fill order of an upper cell: band by band away from the diagonal
-  // (c - r = 1, 2, ...), top to bottom inside a band; the far corner is last.
-  function upperIndex(r, c) {
-    var d = c - r
-    return (d - 1) * grid - (d - 1) * d / 2 + r
+  readonly property int upperCount: grid * (grid - 1) / 2
+  readonly property var unitOfCell: {
+    var map = {}
+    for (var u = 0; u < gaugeUnits.length; u++)
+      for (var k = 0; k < gaugeUnits[u].cells.length; k++) map[gaugeUnits[u].cells[k]] = u
+    return map
+  }
+  // Units with any fill, for the glow's path.
+  readonly property int filledUnits: {
+    var n = 0
+    for (var u = 0; u < gaugeUnits.length; u++) if (unitAmount(u) > 0.02) n = u + 1
+    return n
   }
 
   function mix(a, b, t) {
@@ -96,49 +132,92 @@ Item {
     return t < 0.5 ? mix(gaugeLow, gaugeMid, t * 2) : mix(gaugeMid, gaugeHigh, (t - 0.5) * 2)
   }
 
-  // 0..1 glow on the i-th filled cell while a sweep passes over it.
-  function glowAt(i) {
-    var filled = gauge * upperCount
-    if (wave < 0 || i >= filled) return 0
-    var pos = wave * (filled + 1.5) - 0.75
-    return Math.max(0, 1 - Math.abs(i + 0.5 - pos) / 0.9)
+  // How far a gauge unit is filled, 0..1.
+  function unitAmount(u) {
+    var unit = gaugeUnits[u]
+    return Math.max(0, Math.min(1, (gauge * upperCount - unit.start) / unit.cells.length))
   }
 
-  function gaugeCellColor(r, c) {
-    var i = upperIndex(r, c)
-    var base = warn ? gaugeWarn : gradientAt(upperCount > 1 ? i / (upperCount - 1) : 1)
-    return mix(base, Qt.rgba(1, 1, 1, 1), 0.5 * glowAt(i))
+  // 0..1 glow on a filled unit while a sweep passes over it.
+  function glowAt(u) {
+    if (wave < 0 || u >= filledUnits) return 0
+    var pos = wave * (filledUnits + 1.5) - 0.75
+    return Math.max(0, 1 - Math.abs(u + 0.5 - pos) / 0.9)
   }
 
-  // [opacity, scale] for an upper (gauge) cell.
-  function gaugeLook(r, c) {
-    if (mode === "stopped") return [0.16, 0.3]
-    var i = upperIndex(r, c)
-    var amount = Math.max(0, Math.min(1, gauge * upperCount - i))
-    if (amount <= 0.02) return [0.22, 0.3]
-    // filled cells stay bright (the count is the reading); a partial one is smaller
-    return [Math.min(1, 0.72 + 0.28 * amount + 0.2 * glowAt(i)), 0.45 + 0.55 * amount]
+  function gaugeCellColor(index) {
+    var u = unitOfCell[index]
+    if (u === undefined) return gaugeLow
+    var unit = gaugeUnits[u]
+    var t = upperCount > 1 ? (unit.start + (unit.cells.length - 1) / 2) / (upperCount - 1) : 1
+    var base = warn ? gaugeWarn : gradientAt(Math.min(1, t))
+    return mix(base, Qt.rgba(1, 1, 1, 1), 0.45 * glowAt(u))
+  }
+
+  // [opacity, scale] for a gauge cell.
+  function gaugeLook(index) {
+    if (mode === "stopped") return [0.18, slot[1]]
+    var u = unitOfCell[index]
+    var amount = u === undefined ? 0 : unitAmount(u)
+    if (amount <= 0.02) return slot
+    // filled cells stay bright (the count is the reading); a partial pair is smaller
+    return [Math.min(1, 0.75 + 0.25 * amount + 0.2 * glowAt(u)), slot[1] + (1 - slot[1]) * amount]
+  }
+
+  // Rows of the lower half: 0 = the middle line .. grid-1 = the bottom tip.
+  // Loading lights rows top-down, holds, then drains top-down.
+  function loadingLit(d) {
+    var n = grid
+    var s = step % (2 * n + 3)
+    if (s <= n) return d < s
+    if (s <= n + 2) return true
+    return d >= s - (n + 2)
   }
 
   // [opacity, scale] for one cell in the current mode/step.
   function cellLook(r, c) {
-    if (c > r) return gaugeLook(r, c)
+    if (c > r) return gaugeLook(r * grid + c)
+    var d = r - c
     switch (mode) {
-    case "stopped": return [0.28, 0.3]
-    case "idle": return r === c ? [0.7, 0.85] : [0.3, 0.3]
-    case "asleep": return [r === c ? 0.75 : 0.5, 0.42]
+    case "stopped": return [0.18, slot[1]]
+    case "idle": return d === 0 ? [0.95, 1] : slot
+    case "asleep": return [d === 0 ? 0.6 : 0.42, 0.8]
     case "loading":
-      if (!animate) return [0.55, 0.85]
-      return lowerIndex(r, c) < step % (lowerCount + 3) ? [1, 1] : [0.3, 0.3]
+      if (!animate) return [0.6, 1]
+      return loadingLit(d) ? lit : slot
     case "thinking":
-      if (!animate) return [1, 1]
+      if (!animate) return lit
       var q = step % grid
-      if (r < q) return [0.72, 1]
-      if (r > q) return [0.3, 0.4]
+      if (d < q) return [0.78, 1]
+      if (d > q) return [0.3, 0.86]
       var w = weights[r * grid + c]
       return [w === undefined ? 1 : w, 1]
-    default: return [1, 1]   // ready
+    default: return lit   // ready
     }
+  }
+
+  function rerollRow(d) {
+    // Random attention weights for row d (cells with r - c = d), alike in
+    // mirrored pairs and max-normalised so the strongest is fully lit (like a
+    // softmax peak).
+    var w = weights.slice()
+    if (w.length !== grid * grid) { w = []; for (var k = 0; k < grid * grid; k++) w.push(0.75) }
+    var raw = {}
+    var peak = 0
+    var c, r, m, key
+    for (c = 0; c + d < grid; c++) {
+      r = c + d
+      m = mirrorOf(r, c)
+      key = Math.min(r * grid + c, m[0] * grid + m[1])
+      if (raw[key] === undefined) { raw[key] = 0.2 + Math.pow(Math.random(), 1.4); peak = Math.max(peak, raw[key]) }
+    }
+    for (c = 0; c + d < grid; c++) {
+      r = c + d
+      m = mirrorOf(r, c)
+      key = Math.min(r * grid + c, m[0] * grid + m[1])
+      w[r * grid + c] = 0.35 + 0.65 * raw[key] / peak
+    }
+    weights = w
   }
 
   onModeChanged: { step = 0; if (mode === "thinking") rerollRow(0) }
@@ -160,7 +239,7 @@ Item {
 
   Timer {
     running: root.animate && (root.mode === "thinking" || root.mode === "loading")
-    interval: root.mode === "thinking" ? 150 : 90
+    interval: root.mode === "thinking" ? 170 : 115
     repeat: true
     onTriggered: {
       root.step += 1
@@ -168,30 +247,13 @@ Item {
     }
   }
 
-  // The diamond is laid out directly rather than by rotating the square grid:
-  // cell (r, c) sits at ((r + c) - (grid - 1)) * half across and (r - c) * half
-  // down from the centre, each cell itself a square turned 45°. half (the
-  // lattice step) and each cell's width are whole device pixels, and the centre
-  // is snapped too, so every cell lands on the same sub-pixel phase: they all
-  // render alike and the icon stays mirror-symmetric at any size or scale.
-  readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
-  readonly property int halfPx: Math.max(1, Math.round(pitch / Math.SQRT2 * dpr))
-  readonly property real half: halfPx / dpr
-  // the turned cell's width (its diagonal), whole pixels, same parity as 2*half
-  // so a cell centre and its neighbours share a phase
-  readonly property int cellWPx: {
-    var w = Math.max(2, Math.round(2 * halfPx / (1 + gapRatio)))
-    return w % 2 === 0 ? w : w + 1
-  }
-  readonly property real cellSide: cellWPx / dpr / Math.SQRT2
-
   Item {
     id: matrix
-    // a whole number of device pixels from the icon's own origin
-    width: Math.round(root.width * root.dpr) / root.dpr
-    height: Math.round(root.height * root.dpr) / root.dpr
-    readonly property real cx: Math.round(width * root.dpr / 2) / root.dpr
-    readonly property real cy: Math.round(height * root.dpr / 2) / root.dpr
+    anchors.fill: parent
+    // the centre, on a device-pixel edge, or a pixel's middle for odd-width cells
+    readonly property real phase: (root.cellWPx % 2) * 0.5 / root.dpr
+    readonly property real cx: Math.round(width * root.dpr / 2) / root.dpr + phase
+    readonly property real cy: Math.round(height * root.dpr / 2) / root.dpr + phase
 
     Repeater {
       model: root.grid * root.grid
@@ -210,15 +272,15 @@ Item {
         width: root.cellSide
         height: root.cellSide
         rotation: 45
-        radius: root.cellSide * 0.24 * (look[1] < 0.6 ? 2 : 1)   // dots go round
+        radius: root.cellSide * 0.22
         antialiasing: true
-        color: upper ? root.gaugeCellColor(row, col) : root.color
+        color: upper ? root.gaugeCellColor(index) : root.color
         opacity: look[0]
         scale: look[1]
 
         // smoothing would smear the moving glow, so gauge cells skip it mid-sweep
-        Behavior on opacity { enabled: !(cellItem.upper && root.wave >= 0); NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+        Behavior on opacity { enabled: !(cellItem.upper && root.wave >= 0); NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
         Behavior on color { enabled: !(cellItem.upper && root.wave >= 0); ColorAnimation { duration: Style.duration(180) } }
       }
     }
