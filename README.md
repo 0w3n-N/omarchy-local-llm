@@ -11,14 +11,14 @@ Run local language models with [llama.cpp](https://github.com/ggml-org/llama.cpp
 
 ## The icon
 
-The bar icon is a small matrix split on its diagonal.
+The bar icon is a small matrix split on its diagonal and turned 45°, so it stands as a diamond: the attention mask is the lower half and the VRAM gauge the upper half.
 
 | Part | Shows | States |
 |---|---|---|
-| Lower triangle (bar color) | What the model is doing, drawn as a transformer's causal attention mask | faint dots: server stopped · diagonal only: idle · cells filling: loading · full triangle: ready · shrunken points: asleep · a row walking down with flickering cells: generating |
-| Upper triangle (theme gradient) | How much of your GPU memory the model holds | fills outward from the diagonal, each cell a fixed share of the card (a partly used cell is drawn smaller); cells run low → mid → high colors in fill order, so the color at the tip shows the level too; a soft glow passes through the filled cells now and then and sweeps to the new level when it changes; every filled cell takes the high color, and the glow quickens, when the whole card is over 92% full |
+| Lower half (bar color) | What the model is doing, drawn as a transformer's causal attention mask | faint dots: server stopped · diagonal only: idle · cells filling: loading · full triangle: ready · shrunken points: asleep · a row walking down with flickering cells: generating |
+| Upper half (theme gradient) | How much of your GPU memory the model holds | fills upward from the middle line to the top tip, each cell a fixed share of the card (a partly used cell is drawn smaller); cells run low → mid → high colors in fill order, so the color at the tip shows the level too; a soft glow passes through the filled cells now and then and sweeps to the new level when it changes; every filled cell takes the warning color, and the glow quickens, when the whole card is over 92% full |
 
-The gradient comes from the theme: low = `ch2` from its `scope.json` (else cyan, blue, accent), mid = green (else `ch3`), high = `ch4` (else yellow, then orange). The high end is deliberately not red, which blends into pink and purple themes. With animations turned off, the glow doesn't run.
+The gradient comes from the theme: low = `ch3` from its `scope.json` (else blue, accent), mid = blue (else bright blue), high = `ch2` (else cyan); the warning color is `ch4` (else yellow, then orange). The warning is deliberately not red, which blends into pink and purple themes. With animations turned off, the glow doesn't run.
 
 Left-click opens the panel, right-click unloads the loaded model, middle-click opens the llama.cpp web UI.
 
@@ -50,7 +50,17 @@ The service is named `local-llm` on purpose: Arch's `llama-cpp` package ships it
 
 ## Use
 
-Panel buttons, left to right: pull a model, open llmfit, open the web UI, edit presets, show server logs, open a sandbox shell. Click a model to load or unload it. Keyboard: arrows and Enter, `s` server, `u` unload, `p` pull, `f` llmfit, `w` web UI, `e` presets, `l` logs, `b` sandbox shell, `r` refresh.
+Panel buttons, left to right: pull a model, open llmfit, open the web UI, open `presets.ini` in your default editor (in a window of its own), show server logs, open a sandbox shell. Click a model to load or unload it, or its gear to change its settings. Keyboard: arrows and Enter, `t` settings of the model under the cursor, `s` server, `u` unload, `p` pull, `f` llmfit, `w` web UI, `e` presets, `l` logs, `b` sandbox shell, `r` refresh.
+
+Each model shows the context it runs with and the generation speed measured at that context, from the server's own timing lines (`lllm speed`). A context size you haven't run a model with yet shows `tok/s n/a` until you use it; the speed is kept per model and per context size in `~/.local/state/local-llm/speed.json`, so switching back shows it again.
+
+### Per-model settings
+
+The gear on a model (or `t`) opens its settings under it: context size, KV cache type, temperature, top-p, top-k and the MoE expert cache, each stepped through a list of sensible values ("default" leaves it to `[*]` or llama.cpp). Apply writes them to that model's section of `presets.ini` (keeping your comments; the previous file is saved as `presets.ini.bak`) and reloads the model if it was loaded. The same from a terminal: `lllm tune <model>` shows them, `lllm tune <model> set ctx=65536 kv=q8_0 temp=0.7` changes them. Context choices stop at the model's trained maximum.
+
+### Omarchy engine models
+
+Text models set up with Omarchy's own local models (`omarchy models use`) are listed too, with their state, context and measured speed, and can be started or stopped from the panel. Their settings come from a recipe: for a recipe of your own (`~/.config/omarchy-local-ai/personal/recipes/`) every setting above can be changed, and a new context size is added to the recipe as a variant; a packaged recipe only offers the context sizes it ships with. The engine always restarts a model to apply settings, so the button reads "Apply & load": it frees the card first (unloads router models, stops other engine models) and, if the model can't start, puts the recipe back as it was.
 
 The same things from a terminal (the command is `lllm`; it was `llm` before 1.3):
 
@@ -64,7 +74,9 @@ lllm info <model>                 explain a model: layers, experts, quantization
 lllm rank | bench <model…>        order models best-first; measure speed + a short quiz
 lllm classify <model> -l A,B …    choose between fixed labels, with probabilities
 lllm serve | stop | restart | status | logs
-lllm edit                         per-model settings
+lllm edit                         open presets.ini in your editor
+lllm tune <model> [set k=v …]     show or change one model's settings
+lllm speed                        measured tok/s per model and context size
 ```
 
 The panel lists your models best-first. `lllm bench <model>` (or `--missing` / `--all`) measures each model's generation speed through the server with your settings, then answers a 4-question math quiz on a temporary copy of the model with four slots, so the questions run at once (it gets the model's settings from `presets.ini` and the model's folder, as the router does, listens only on a private socket, and stops when the quiz ends); models you haven't benchmarked get an estimate from their file (size, active parameters, quantization, and whether they fit in VRAM). The score is 65% quality and 35% speed, so a strong model that's somewhat slower still ranks above a fast, weak one. `lllm rank` shows the order and where each number came from; the panel shows the score and size under each model (`~` = estimated) and re-sorts whenever models or presets change. To keep the server's order instead, set "Model list order" in the widget's settings. Measurements are kept in `~/.local/share/local-llm/bench.json`, the ranking in `~/.cache/local-llm/rank.json`.

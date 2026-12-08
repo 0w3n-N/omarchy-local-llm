@@ -2,9 +2,11 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-// A square split on its diagonal into two triangles.
+// A square matrix split on its diagonal into two triangles, turned 45° so it
+// stands as a diamond: the diagonal runs across its middle, the attention mask
+// is the lower half and the VRAM gauge the upper half.
 //
-// Lower triangle (incl. the diagonal), bar colour — the causal attention mask
+// Lower half (incl. the diagonal), bar colour — the causal attention mask
 // every decoder-only transformer uses so token i only sees tokens 0..i. It acts
 // out what the local model is doing:
 //   stopped  — empty matrix, faint dots only
@@ -16,16 +18,16 @@ import qs.Commons as Commons
 //              attention weights flickering, rows above settled, rows below
 //              still masked
 //
-// Upper triangle — the half a causal mask hides, used as a VRAM gauge: the
-// share of the card the model is holding. It fills outward from the diagonal
-// to the far corner, its cells splitting the card evenly (6 on a 4x4 grid, each
+// Upper half — the triangle a causal mask hides, used as a VRAM gauge: the
+// share of the card the model is holding. It fills upward from the middle
+// line to the top tip, its cells splitting the card evenly (6 on a 4x4 grid, each
 // a sixth of the card; a partial cell is drawn smaller), and drains when the
 // model sleeps or unloads. Each cell has its own colour on a low -> mid -> high
 // gradient in fill order, so the colour at the tip says how full the card is
 // as well as the count does. A soft glow travels through the filled cells now
 // and then (and sweeps to the new level when it changes) without ever dimming
 // them, so the amount stays readable. When the whole card is nearly full,
-// every filled cell takes the high colour and the glow quickens.
+// every filled cell takes the warning colour and the glow quickens.
 Item {
   id: root
 
@@ -35,7 +37,8 @@ Item {
   property int grid: 4
   property color gaugeLow: Commons.Color.accent      // first cell
   property color gaugeMid: gaugeLow                   // middle of the gradient
-  property color gaugeHigh: Commons.Color.urgent      // far corner, and the "card nearly full" colour
+  property color gaugeHigh: Commons.Color.accent      // top tip
+  property color gaugeWarn: Commons.Color.urgent      // every filled cell while the card is nearly full
   property real gauge: 0          // 0..1 share of VRAM held by the model
   property bool warn: false       // whole GPU nearly full
   property real wave: -1          // glow position, 0..1 while a sweep runs
@@ -44,8 +47,12 @@ Item {
   // With animations off Style.duration() is 0: show still frames, never loop.
   readonly property bool animate: Style.duration(100) > 0
 
-  readonly property real gapRatio: 0.34
-  readonly property real cell: iconSize / (grid + (grid - 1) * gapRatio)
+  readonly property real gapRatio: 0.38
+  // The diamond's width and height, a little past iconSize: its corners are
+  // empty, so it reads the size a square of iconSize would.
+  readonly property real diamond: iconSize * 1.26
+  readonly property real side: diamond / Math.SQRT2
+  readonly property real cell: side / (grid + (grid - 1) * gapRatio)
   readonly property real pitch: cell * (1 + gapRatio)
   readonly property int lowerCount: grid * (grid + 1) / 2
   readonly property int upperCount: grid * (grid - 1) / 2
@@ -99,7 +106,7 @@ Item {
 
   function gaugeCellColor(r, c) {
     var i = upperIndex(r, c)
-    var base = warn ? gaugeHigh : gradientAt(upperCount > 1 ? i / (upperCount - 1) : 1)
+    var base = warn ? gaugeWarn : gradientAt(upperCount > 1 ? i / (upperCount - 1) : 1)
     return mix(base, Qt.rgba(1, 1, 1, 1), 0.5 * glowAt(i))
   }
 
@@ -161,31 +168,59 @@ Item {
     }
   }
 
-  Repeater {
-    model: root.grid * root.grid
+  // The diamond is laid out directly rather than by rotating the square grid:
+  // cell (r, c) sits at ((r + c) - (grid - 1)) * half across and (r - c) * half
+  // down from the centre, each cell itself a square turned 45°. half (the
+  // lattice step) and each cell's width are whole device pixels, and the centre
+  // is snapped too, so every cell lands on the same sub-pixel phase: they all
+  // render alike and the icon stays mirror-symmetric at any size or scale.
+  readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+  readonly property int halfPx: Math.max(1, Math.round(pitch / Math.SQRT2 * dpr))
+  readonly property real half: halfPx / dpr
+  // the turned cell's width (its diagonal), whole pixels, same parity as 2*half
+  // so a cell centre and its neighbours share a phase
+  readonly property int cellWPx: {
+    var w = Math.max(2, Math.round(2 * halfPx / (1 + gapRatio)))
+    return w % 2 === 0 ? w : w + 1
+  }
+  readonly property real cellSide: cellWPx / dpr / Math.SQRT2
 
-    Rectangle {
-      id: cellItem
-      required property int index
-      readonly property int row: Math.floor(index / root.grid)
-      readonly property int col: index % root.grid
-      readonly property bool upper: col > row
-      readonly property var look: root.cellLook(row, col)
+  Item {
+    id: matrix
+    // a whole number of device pixels from the icon's own origin
+    width: Math.round(root.width * root.dpr) / root.dpr
+    height: Math.round(root.height * root.dpr) / root.dpr
+    readonly property real cx: Math.round(width * root.dpr / 2) / root.dpr
+    readonly property real cy: Math.round(height * root.dpr / 2) / root.dpr
 
-      x: col * root.pitch
-      y: row * root.pitch
-      width: root.cell
-      height: root.cell
-      radius: root.cell * 0.24 * (look[1] < 0.6 ? 2 : 1)   // dots go round
-      antialiasing: true
-      color: upper ? root.gaugeCellColor(row, col) : root.color
-      opacity: look[0]
-      scale: look[1]
+    Repeater {
+      model: root.grid * root.grid
 
-      // smoothing would smear the moving glow, so gauge cells skip it mid-sweep
-      Behavior on opacity { enabled: !(cellItem.upper && root.wave >= 0); NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
-      Behavior on scale { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
-      Behavior on color { enabled: !(cellItem.upper && root.wave >= 0); ColorAnimation { duration: Style.duration(180) } }
+      Rectangle {
+        id: cellItem
+        required property int index
+        readonly property int row: Math.floor(index / root.grid)
+        readonly property int col: index % root.grid
+        readonly property bool upper: col > row
+        readonly property var look: root.cellLook(row, col)
+
+        // mask below the middle line, gauge above it
+        x: matrix.cx + (row + col - (root.grid - 1)) * root.half - width / 2
+        y: matrix.cy + (row - col) * root.half - height / 2
+        width: root.cellSide
+        height: root.cellSide
+        rotation: 45
+        radius: root.cellSide * 0.24 * (look[1] < 0.6 ? 2 : 1)   // dots go round
+        antialiasing: true
+        color: upper ? root.gaugeCellColor(row, col) : root.color
+        opacity: look[0]
+        scale: look[1]
+
+        // smoothing would smear the moving glow, so gauge cells skip it mid-sweep
+        Behavior on opacity { enabled: !(cellItem.upper && root.wave >= 0); NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+        Behavior on color { enabled: !(cellItem.upper && root.wave >= 0); ColorAnimation { duration: Style.duration(180) } }
+      }
     }
   }
 }

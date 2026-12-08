@@ -2653,6 +2653,663 @@ def cmd_completion(args):
         die("usage: lllm completion [bash|install|remove]")
 
 
+ENGINE_STATUS = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omarchy/agent-local/status.json"
+ENGINE_UNIT = "omarchy-agent-local-model-{}.service"
+ENGINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+
+
+def engine_models():
+    """Text models set up in Omarchy's own model engine (`omarchy models`), each with
+    the state of its systemd unit: loaded once its server answers /health."""
+    if not shutil.which("omarchy-models"):
+        return []
+    try:
+        status = json.loads(ENGINE_STATUS.read_text())
+    except (OSError, ValueError):
+        return []
+    units = {}
+    try:
+        out = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
+                              "--no-pager", ENGINE_UNIT.format("*")],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 4:
+                units[f[0]] = (f[2], f[3])  # ACTIVE, SUB
+    except (OSError, subprocess.SubprocessError):
+        pass
+    models = []
+    for rid, m in (status.get("models") or {}).items():
+        if not isinstance(m, dict) or m.get("kind", "text") != "text" or not ENGINE_ID_RE.match(rid):
+            continue
+        active, sub = units.get(ENGINE_UNIT.format(rid), ("inactive", "dead"))
+        state = {"activating": "loading", "deactivating": "unloading",
+                 "failed": "failed", "reloading": "loading"}.get(active, "unloaded")
+        port = m.get("port")
+        if active == "active":
+            state = "loading"
+            if isinstance(port, int) and 0 < port < 65536:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            state = "loaded"
+                except (OSError, ValueError):
+                    pass
+        models.append({"id": rid, "name": str(m.get("name") or rid)[:80], "status": state,
+                       "ctx": m.get("ctx") if isinstance(m.get("ctx"), int) else None,
+                       "port": port if isinstance(port, int) else None})
+    return models
+
+
+def cmd_engine(args):
+    """`lllm engine [--json]` lists Omarchy engine models; `lllm engine start|stop <id>`."""
+    if args and args[0] in ("start", "stop"):
+        if len(args) != 2 or not ENGINE_ID_RE.match(args[1]):
+            die("usage: lllm engine start|stop <recipe>")
+        if not shutil.which("omarchy-models"):
+            die("omarchy-models not found (Omarchy's model engine is not installed)")
+        extra = []
+        if args[0] == "start":
+            # One card: free it of the router's model first (the engine's --make-room
+            # only stops the engine's own models).
+            try:
+                if loaded_names():
+                    cmd_unload([])
+            except (OSError, SystemExit, ValueError):
+                pass
+            extra = ["--make-room"]
+        sys.exit(subprocess.run(["omarchy-models", args[0], *extra, args[1]]).returncode)
+    models = engine_models()
+    if "--json" in args:
+        print(json.dumps({"models": models}))
+        return
+    if not models:
+        print("no text models set up in Omarchy's model engine (omarchy models list)")
+        return
+    for m in models:
+        print(f"{m['id']:<55} {m['status']:<10} {m['ctx'] or '':>8}")
+
+
+# ---------------------------------------------------------------- speed + tune
+# Measured generation speed per model and context size, read from the servers'
+# own timing lines in the journal (the router's and the Omarchy engine's), so
+# every real use counts and nothing is sent to a model to measure it.
+STATE_DIR = SETUP_RECORD.parent
+SPEED_FILE = STATE_DIR / "speed.json"
+SPEED_MIN_TOKENS = 32        # shorter replies time mostly overhead
+SPEED_HISTORY_TOKENS = 8192  # older runs fade: the newest ~8k tokens weigh the average
+SPEED_BACKFILL = "-30d"      # the first scan reads this far back
+_JOURNAL_GREP = r"spawning server instance with name|n_ctx_slot|\| +eval time"
+_SPAWN_RE = re.compile(r"spawning server instance with name=(\S+) on port (\d+)")
+_PORT_RE = re.compile(r"^\[(\d+)\]\s")
+_SLOTS_RE = re.compile(r"n_slots = (\d+), n_ctx_slot = (\d+)(?:, kv_unified = '(\w+)')?")
+_EVAL_RE = re.compile(r"\|\s+eval time =\s*([\d.]+) ms /\s*(\d+) tokens\b")
+
+
+def _speed_load():
+    try:
+        data = json.loads(SPEED_FILE.read_text())
+        if isinstance(data, dict) and isinstance(data.get("models"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "models": {}}
+
+
+def _write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        try:
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _speed_add(data, model, ctx, ms, tokens, when):
+    if not model or not ctx or tokens < SPEED_MIN_TOKENS or ms <= 0:
+        return
+    tps = tokens * 1000.0 / ms
+    rec = data["models"].setdefault(model, {}).setdefault(str(ctx), {"tps": tps, "tokens": 0, "runs": 0})
+    old = min(rec.get("tokens", 0), SPEED_HISTORY_TOKENS)
+    rec["tps"] = round((rec.get("tps", tps) * old + tps * tokens) / (old + tokens), 2)
+    rec["tokens"] = rec.get("tokens", 0) + tokens
+    rec["runs"] = rec.get("runs", 0) + 1
+    rec["updated"] = int(when)
+
+
+def speed_update():
+    """Fold timing lines logged since the last scan into SPEED_FILE; returns the data."""
+    import fcntl
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / ".speed.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = _speed_load()
+        cmd = ["journalctl", "--user", "-o", "json", "--no-pager", "-u", UNIT,
+               "-u", ENGINE_UNIT.format("*"), "-g", _JOURNAL_GREP]
+        cursor = data.get("cursor")
+        cmd += ["--after-cursor", cursor] if isinstance(cursor, str) and cursor else ["--since", SPEED_BACKFILL]
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            return data
+        ports = data.setdefault("router_ports", {})   # port -> [model, ctx]
+        engine_ctx = data.setdefault("engine_ctx", {})  # recipe -> ctx
+        prefix, suffix = ENGINE_UNIT.split("{}")
+        last = None
+        for line in out.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            last = e.get("__CURSOR") or last
+            msg = e.get("MESSAGE")
+            if not isinstance(msg, str):
+                continue
+            unit = e.get("_SYSTEMD_USER_UNIT") or ""
+            try:
+                when = int(e.get("__REALTIME_TIMESTAMP", "0")) / 1e6
+            except ValueError:
+                when = time.time()
+            slots = _SLOTS_RE.search(msg)
+            ev = _EVAL_RE.search(msg)
+            if unit == UNIT:
+                m = _SPAWN_RE.search(msg)
+                if m:
+                    ports[m.group(2)] = [m.group(1), None]
+                    continue
+                p = _PORT_RE.match(msg)
+                if not p or p.group(1) not in ports:
+                    continue
+                if slots:
+                    n, per = int(slots.group(1)), int(slots.group(2))
+                    ports[p.group(1)][1] = per if slots.group(3) == "true" else n * per
+                elif ev:
+                    _speed_add(data, ports[p.group(1)][0], ports[p.group(1)][1],
+                               float(ev.group(1)), int(ev.group(2)), when)
+            elif unit.startswith(prefix) and unit.endswith(suffix):
+                rid = unit[len(prefix):len(unit) - len(suffix)]
+                if not ENGINE_ID_RE.match(rid):
+                    continue
+                if slots:
+                    n, per = int(slots.group(1)), int(slots.group(2))
+                    engine_ctx[rid] = per if slots.group(3) == "true" else n * per
+                elif ev:
+                    _speed_add(data, rid, engine_ctx.get(rid), float(ev.group(1)), int(ev.group(2)), when)
+        if len(ports) > 64:  # ports are reused; keep the newest
+            for k in list(ports)[:-64]:
+                del ports[k]
+        if last:
+            data["cursor"] = last
+        _write_atomic(SPEED_FILE, json.dumps(data, indent=1) + "\n")
+        return data
+
+
+def cmd_speed(args):
+    """`lllm speed [--json]`: measured tok/s per model and context size."""
+    data = speed_update()
+    if "--json" in args:
+        print(json.dumps({"models": {m: {c: {"tps": r["tps"], "runs": r.get("runs", 0), "updated": r.get("updated", 0)}
+                                          for c, r in by.items()} for m, by in data["models"].items()}}))
+        return
+    if not data["models"]:
+        print("no generation measured yet: speeds appear here after a model has answered")
+        return
+    w = max(len(m) for m in data["models"])
+    print(f"{'MODEL':<{w}}  {'CTX':>8}  {'TOK/S':>7}  RUNS")
+    for m in sorted(data["models"]):
+        for c, r in sorted(data["models"][m].items(), key=lambda kv: int(kv[0])):
+            print(f"{m:<{w}}  {int(c):>8}  {r['tps']:>7.1f}  {r.get('runs', 0)}")
+
+
+# Per-model settings the panels can change. Each choice list is what the
+# panel steps through; None means "not set here" (the default applies).
+TUNE_CTX = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+TUNE_KV = ["f16", "q8_0", "q4_0"]
+TUNE_TEMP = [round(i / 10, 1) for i in range(0, 21)]
+TUNE_TOP_P = [round(i / 20, 2) for i in range(1, 21)]
+TUNE_TOP_K = [0, 1, 5, 10, 20, 40, 50, 64, 100]
+TUNE_MOE = [0, 1024, 2048, 3072, 4096, 6144, 8192]
+TUNE_KEYS = ("ctx", "kv", "temp", "top_p", "top_k", "moe")
+# presets.ini keys (llama-server flags) for each setting
+PRESET_KEYS = {"ctx": ("ctx-size",), "kv": ("cache-type-k", "cache-type-v"), "temp": ("temp",),
+               "top_p": ("top-p",), "top_k": ("top-k",), "moe": ("moe-cache-mib",)}
+ENGINE_PERSONAL = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy-local-ai/personal/recipes"
+ENGINE_MODELS_DIR = ENGINE_STATUS.parent / "models"
+ENGINE_DATA = Path.home() / ".local/share/omarchy/agent-local"
+
+
+def _num(v, cast=float):
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _choices(base, value, allow_none=True):
+    out = list(base)
+    if value is not None and value not in out:
+        out.append(value)
+        out.sort(key=lambda x: (isinstance(x, str), x))
+    return ([None] if allow_none else []) + out
+
+
+def _ctx_choices(value, ctx_max):
+    base = [c for c in TUNE_CTX if not ctx_max or c <= ctx_max]
+    if ctx_max and ctx_max not in base and ctx_max <= TUNE_CTX[-1]:
+        base.append(ctx_max)
+    return _choices(sorted(base), value, allow_none=False)
+
+
+def _gguf_ctx(path):
+    try:
+        kv, _ = read_gguf(path, tensors=False)
+    except (OSError, ValueError, Exception):  # a damaged header must not break the panel
+        return None
+    arch = kv.get("general.architecture")
+    v = kv.get(f"{arch}.context_length") if arch else None
+    return int(v) if isinstance(v, int) and v > 0 else None
+
+
+def _speed_by_ctx(data, model):
+    return {c: {"tps": r["tps"], "runs": r.get("runs", 0)} for c, r in data["models"].get(model, {}).items()}
+
+
+def _engine_env():
+    """The engine reads a personal catalog from OMARCHY_LOCAL_AI_CATALOG; the shell that runs
+    the panel may have started before it was set, so take it from the user manager too."""
+    env = dict(os.environ)
+    if not env.get("OMARCHY_LOCAL_AI_CATALOG"):
+        try:
+            out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            for line in out.splitlines():
+                if line.startswith("OMARCHY_LOCAL_AI_CATALOG="):
+                    env["OMARCHY_LOCAL_AI_CATALOG"] = line.split("=", 1)[1]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return env
+
+
+# ---- router models: their presets.ini section
+def _router_tune(name, speed):
+    eff = _preset(name)
+    path = local_models().get(name) or (Path(eff["model"]).expanduser() if eff.get("model") else None)
+    ctx_max = None
+    if path and path.exists():
+        try:
+            ctx_max = _gguf_ctx(_model_files(path)[0])
+        except (OSError, ValueError):
+            pass
+    ctx = _num(eff.get("ctx-size"), int) or ctx_max
+    kv = eff.get("cache-type-k") or None
+    temp, top_p = _num(eff.get("temp")), _num(eff.get("top-p"))
+    top_k, moe = _num(eff.get("top-k"), int), _num(eff.get("moe-cache-mib"), int)
+    params = [{"key": "ctx", "value": ctx, "choices": _ctx_choices(ctx, ctx_max)},
+              {"key": "kv", "value": kv, "choices": _choices(TUNE_KV, kv)},
+              {"key": "temp", "value": temp, "choices": _choices(TUNE_TEMP, temp)},
+              {"key": "top_p", "value": top_p, "choices": _choices(TUNE_TOP_P, top_p)},
+              {"key": "top_k", "value": top_k, "choices": _choices(TUNE_TOP_K, top_k)}]
+    if moe is not None:
+        params.append({"key": "moe", "value": moe, "choices": _choices(TUNE_MOE, moe)})
+    return {"id": name, "kind": "router", "editable": True, "ctx": ctx, "ctx_max": ctx_max,
+            "params": params, "speed": speed}
+
+
+def _preset_edit(text, section, changes):
+    """presets.ini text with `changes` ({flag: value or None}) applied to [section];
+    other lines and comments stay as they are. None removes the key."""
+    lines = text.split("\n")
+    head = re.compile(r"^\s*\[(.+?)\]\s*$")
+    start = next((i for i, l in enumerate(lines) if (m := head.match(l)) and m.group(1) == section), None)
+    if start is None:
+        add = [f"{k} = {v}" for k, v in changes.items() if v is not None]
+        if not add:
+            return text
+        body = text.rstrip("\n")
+        return body + ("\n\n" if body else "") + f"[{section}]\n" + "\n".join(add) + "\n"
+    end = next((i for i in range(start + 1, len(lines)) if head.match(lines[i])), len(lines))
+    todo = dict(changes)
+    out = lines[:start + 1]
+    last_setting = start
+    for i in range(start + 1, end):
+        m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", lines[i])
+        if m and m.group(1) in todo:
+            v = todo.pop(m.group(1))
+            if v is not None:
+                out.append(f"{m.group(1)} = {v}")
+                last_setting = len(out) - 1
+            continue
+        out.append(lines[i])
+        if m:
+            last_setting = len(out) - 1
+    add = [f"{k} = {v}" for k, v in todo.items() if v is not None]
+    out[last_setting + 1:last_setting + 1] = add
+    return "\n".join(out + lines[end:])
+
+
+def _wait_reload(before, timeout=15):
+    """Wait until local-llm-reload.service has run since `before` (its last finish time)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _reload_stamp() != before:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def _reload_stamp():
+    try:
+        return subprocess.run(["systemctl", "--user", "show", "-p", "InactiveEnterTimestampMonotonic",
+                               "--value", "local-llm-reload.service"], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _router_apply(name, values):
+    if not PRESETS.exists():
+        die(f"{PRESETS} doesn't exist yet: run lllm setup")
+    changes = {}
+    for key, value in values.items():
+        for flag in PRESET_KEYS[key]:
+            changes[flag] = value
+    text = PRESETS.read_text()
+    new = _preset_edit(text, name, changes)
+    if new == text:
+        print("nothing to change")
+        return
+    loaded = loaded_names()
+    stamp = _reload_stamp()
+    shutil.copy2(PRESETS, PRESETS.with_name(PRESETS.name + ".bak"))
+    _write_atomic(PRESETS, new)
+    # The reload unit sees the file change and rescans the presets.
+    if not _wait_reload(stamp):
+        reload_server()
+    if name in loaded:
+        # A loaded model keeps the settings it was started with: load it again.
+        unload(name)
+        for _ in range(50):
+            if name not in loaded_names():
+                break
+            time.sleep(0.2)
+    now = loaded_names()
+    for n in loaded:
+        if n not in now:
+            try:
+                api("/models/load", {"model": n}, timeout=15)
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                print(f"lllm: couldn't load {n} again: {e}", file=sys.stderr)
+    print(f"updated [{name}] in {PRESETS}" + (" and loaded it again" if name in loaded else ""))
+
+
+# ---- engine models: their personal recipe, then `omarchy-models use`
+def _engine_recipe_path(rid):
+    p = ENGINE_PERSONAL / f"{rid}.toml"
+    return p if p.is_file() else None
+
+
+def _engine_manifest(rid):
+    try:
+        return json.loads((ENGINE_MODELS_DIR / f"{rid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _engine_tune(rid, speed):
+    import tomllib
+
+    status = next((m for m in engine_models() if m["id"] == rid), None)
+    if status is None:
+        die(f"{rid} isn't a text model set up in Omarchy's model engine")
+    manifest = _engine_manifest(rid)
+    recipe = manifest.get("recipe") or {}
+    ctx_max = None
+    model_rel = (manifest.get("roles") or {}).get("model")
+    for rec in manifest.get("files") or []:
+        if rec.get("dest") == model_rel or rec.get("path") == model_rel:
+            sha = rec.get("sha256")
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                ctx_max = _gguf_ctx(ENGINE_DATA / "blobs/sha256" / sha)
+    ctx = status.get("ctx")
+    path = _engine_recipe_path(rid)
+    if path is None:
+        # A packaged recipe can't be edited: only the context sizes it was measured at.
+        ctxs = sorted({v.get("ctx") for v in recipe.get("variant") or [] if isinstance(v.get("ctx"), int)})
+        return {"id": rid, "kind": "engine", "editable": False, "ctx": ctx, "ctx_max": ctx_max,
+                "params": [{"key": "ctx", "value": ctx, "choices": _choices(ctxs, ctx, allow_none=False)}],
+                "speed": speed}
+    try:
+        recipe = tomllib.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        die(f"{path}: {e}")
+    args = [str(a) for a in (recipe.get("server") or {}).get("args") or []]
+
+    def flag(name, cast=str):
+        return _num(args[args.index(name) + 1], cast) if name in args[:-1] else None
+
+    sampling = recipe.get("sampling") or {}
+    kv, moe = flag("--cache-type-k"), flag("--moe-cache-mib", int)
+    temp, top_p = _num(sampling.get("temperature")), _num(sampling.get("top_p"))
+    top_k = _num(sampling.get("top_k"), int)
+    params = [{"key": "ctx", "value": ctx, "choices": _ctx_choices(ctx, ctx_max)},
+              {"key": "kv", "value": kv, "choices": _choices(TUNE_KV, kv)},
+              {"key": "temp", "value": temp, "choices": _choices(TUNE_TEMP, temp)},
+              {"key": "top_p", "value": top_p, "choices": _choices(TUNE_TOP_P, top_p)},
+              {"key": "top_k", "value": top_k, "choices": _choices(TUNE_TOP_K, top_k)}]
+    if moe is not None:
+        params.append({"key": "moe", "value": moe, "choices": _choices(TUNE_MOE, moe)})
+    return {"id": rid, "kind": "engine", "editable": True, "ctx": ctx, "ctx_max": ctx_max,
+            "params": params, "speed": speed}
+
+
+def _toml_value(v):
+    return json.dumps(v) if isinstance(v, str) else repr(v)
+
+
+def _recipe_edit(text, values):
+    """Recipe TOML text with `values` applied: a [[variant]] for a new ctx (a copy of the
+    first one), --cache-type-k/v and --moe-cache-mib in [server] args, [sampling] keys."""
+    import tomllib
+
+    data = tomllib.loads(text)
+    lines = text.split("\n")
+    header = re.compile(r"^\s*\[")
+
+    def block(name, array=False):
+        pat = re.compile(r"^\s*\[\[" + re.escape(name) + r"\]\]\s*$" if array else r"^\s*\[" + re.escape(name) + r"\]\s*$")
+        spans = []
+        for i, l in enumerate(lines):
+            if pat.match(l):
+                end = next((j for j in range(i + 1, len(lines)) if header.match(lines[j])), len(lines))
+                spans.append((i, end))
+        return spans
+
+    ctx = values.get("ctx")
+    if ctx and not any(v.get("ctx") == ctx for v in data.get("variant") or []):
+        spans = block("variant", array=True)
+        if not spans:
+            raise ValueError("the recipe has no [[variant]] to copy")
+        s, e = spans[0]
+        copy = [re.sub(r"^(\s*ctx\s*=\s*)\d+", rf"\g<1>{ctx}", l) for l in lines[s:e]]
+        while copy and not copy[-1].strip():
+            copy.pop()
+        at = spans[-1][1]
+        while at > spans[-1][0] and not lines[at - 1].strip():
+            at -= 1
+        lines[at:at] = [""] + copy
+    args_changes = {}
+    if "kv" in values:
+        args_changes["--cache-type-k"] = args_changes["--cache-type-v"] = values["kv"]
+    if "moe" in values:
+        args_changes["--moe-cache-mib"] = None if values["moe"] is None else str(values["moe"])
+    if args_changes:
+        spans = block("server")
+        if not spans:
+            lines += ["", "[server]", "args = []"]
+            spans = block("server")
+        s, e = spans[0]
+        seg = "\n".join(lines[s:e])
+        m = re.search(r"(?ms)^args\s*=\s*\[(.*?)\]", seg)
+        args = [str(a) for a in (data.get("server") or {}).get("args") or []]
+        for name, v in args_changes.items():
+            if name in args[:-1]:
+                i = args.index(name)
+                if v is None:
+                    del args[i:i + 2]
+                else:
+                    args[i + 1] = v
+            elif v is not None:
+                args += [name, v]
+        rows, row = [], []
+        for a in args:
+            if row and len(", ".join(row + [json.dumps(a)])) > 88:
+                rows.append(", ".join(row))
+                row = []
+            row.append(json.dumps(a))
+        if row:
+            rows.append(", ".join(row))
+        new_args = "args = [" + (",\n        ".join(rows)) + "]"
+        seg = seg[:m.start()] + new_args + seg[m.end():] if m else seg.rstrip("\n") + "\n" + new_args
+        lines[s:e] = seg.split("\n")
+    sampling = {k2: values[k1] for k1, k2 in (("temp", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"))
+                if k1 in values}
+    if sampling:
+        spans = block("sampling")
+        if not spans:
+            lines += ["", "[sampling]"]
+            spans = block("sampling")
+        s, e = spans[0]
+        body = lines[s + 1:e]
+        for key, v in sampling.items():
+            idx = next((i for i, l in enumerate(body) if re.match(rf"^\s*{key}\s*=", l)), None)
+            if v is None:
+                if idx is not None:
+                    del body[idx]
+            elif idx is not None:
+                body[idx] = f"{key} = {_toml_value(v)}"
+            else:
+                at = len(body)
+                while at > 0 and not body[at - 1].strip():
+                    at -= 1
+                body.insert(at, f"{key} = {_toml_value(v)}")
+        lines[s + 1:e] = body
+    out = "\n".join(lines)
+    tomllib.loads(out)  # never write a recipe that doesn't parse
+    return out
+
+
+def _engine_apply(rid, values):
+    if not shutil.which("omarchy-models"):
+        die("omarchy-models not found (Omarchy's model engine is not installed)")
+    current = next((m for m in engine_models() if m["id"] == rid), None)
+    if current is None:
+        die(f"{rid} isn't a text model set up in Omarchy's model engine")
+    path = _engine_recipe_path(rid)
+    if path is None and set(values) - {"ctx"}:
+        die(f"{rid} comes from Omarchy's packaged catalog: only its context size can change")
+    ctx = values.get("ctx") or current.get("ctx")
+    old_text = path.read_text() if path else None
+    if path:
+        try:
+            new_text = _recipe_edit(old_text, values)
+        except ValueError as e:
+            die(f"{path.name}: {e}")
+        if new_text != old_text:
+            _write_atomic(path, new_text)
+    # One card: free it of the router's model and the engine's other models first.
+    try:
+        if loaded_names():
+            cmd_unload([])
+    except (OSError, SystemExit, ValueError):
+        pass
+    for m in engine_models():
+        if m["id"] != rid and m["status"] in ("loaded", "loading"):
+            try:
+                subprocess.run(["omarchy-models", "stop", m["id"]], capture_output=True, timeout=120)
+            except subprocess.TimeoutExpired:
+                die(f"stopping {m['id']} took over 2 minutes")
+    cmd = ["omarchy-models", "use", rid] + (["--ctx", str(ctx)] if ctx else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=_engine_env(), timeout=900)
+    except subprocess.TimeoutExpired:
+        r = subprocess.CompletedProcess(cmd, 124, "", "omarchy-models use took over 15 minutes")
+    if r.returncode != 0:
+        if path and old_text is not None:
+            _write_atomic(path, old_text)  # keep the recipe the model last ran with
+        lines = (r.stderr.strip() or r.stdout.strip() or f"omarchy-models use failed ({r.returncode})").splitlines()
+        die(lines[-1])
+    print(f"{rid} runs with context {ctx}")
+
+
+def _tune_value(key, raw):
+    if raw in ("", "default", "none", "null"):
+        if key == "ctx":
+            die("ctx needs a size")
+        return None
+    if key in ("ctx", "top_k", "moe"):
+        v = _num(raw, int)
+        lo, hi = {"ctx": (512, 1 << 22), "top_k": (0, 1000), "moe": (0, 1 << 20)}[key]
+        if v is None or not lo <= v <= hi:
+            die(f"{key}: expected a whole number from {lo} to {hi}")
+        return v
+    if key == "kv":
+        if raw not in KV_BYTES:
+            die(f"kv: one of {', '.join(KV_BYTES)}")
+        return raw
+    v = _num(raw)
+    hi = 2.0 if key == "temp" else 1.0
+    if v is None or not 0 <= v <= hi or not math.isfinite(v):
+        die(f"{key}: expected a number from 0 to {hi}")
+    return round(v, 2)
+
+
+def cmd_tune(args):
+    """`lllm tune <model> [--json]` shows a model's settings; `lllm tune <model> set k=v …` changes them."""
+    if not args or args[0].startswith("-"):
+        die("usage: lllm tune <model> [--json] | lllm tune <model> set ctx=N kv=q8_0 temp=0.7 …")
+    name = args[0]
+    if len(name) > 200 or not re.fullmatch(r"[\w.+:@-]+", name):
+        die("invalid model name")
+    engine_ids = {m["id"] for m in engine_models()}
+    if len(args) > 1 and args[1] == "set":
+        values = {}
+        for pair in args[2:]:
+            key, sep, raw = pair.partition("=")
+            if not sep or key not in TUNE_KEYS:
+                die(f"unknown setting '{pair}' (settings: {', '.join(TUNE_KEYS)})")
+            values[key] = _tune_value(key, raw.strip())
+        if not values:
+            die("nothing to set")
+        if name in engine_ids:
+            _engine_apply(name, values)
+        else:
+            if name not in {m["id"] for m in (server_models(reload=False) or [])} and name not in local_models():
+                die(f"no model '{name}' (lllm ls)")
+            _router_apply(name, values)
+        return
+    speed = _speed_by_ctx(speed_update(), name)
+    info = _engine_tune(name, speed) if name in engine_ids else _router_tune(name, speed)
+    if "--json" in args:
+        print(json.dumps(info))
+        return
+    print(f"{info['id']} ({'Omarchy engine' if info['kind'] == 'engine' else 'router'})")
+    for p in info["params"]:
+        print(f"  {p['key']:<6} {p['value'] if p['value'] is not None else 'default'}")
+    for c, s in sorted(info["speed"].items(), key=lambda kv: int(kv[0])):
+        print(f"  {int(c):>8} ctx  {s['tps']:.1f} tok/s  ({s['runs']} runs)")
+
+
 HELP = f"""\
 lllm — Hugging Face GGUF models served by llama.cpp (router at {SERVER})
 
@@ -2673,6 +3330,12 @@ lllm — Hugging Face GGUF models served by llama.cpp (router at {SERVER})
                                   --refusal grades whether a reply attempted a request)
   lllm rm <model> [-y]            delete a model
   lllm unload [model]             free VRAM now (default: all loaded)
+  lllm engine [--json]            text models in Omarchy's own model engine + state
+  lllm engine start|stop <recipe> start (making room) or stop one of them
+  lllm speed [--json]             measured tok/s per model and context size (from the logs)
+  lllm tune <model> [--json]      a model's context, KV cache and sampling settings
+  lllm tune <model> set k=v …     change them: ctx=N kv=f16|q8_0|q4_0 temp= top_p= top_k=
+                                  moe= (value "default" clears one); a loaded model reloads
 
   lllm serve | stop | restart | status | logs
   lllm fit                        open llmfit (model recommendations for your hardware)
@@ -2700,6 +3363,7 @@ COMMANDS = {
     "status": cmd_status, "logs": cmd_logs, "ui": cmd_ui, "edit": cmd_edit,
     "fit": cmd_fit, "sandbox": cmd_sandbox, "setup": cmd_setup, "key": cmd_key, "reload": cmd_reload, "uninstall": cmd_uninstall,
     "completion": cmd_completion, "__complete": cmd_complete, "bench": cmd_bench, "rank": cmd_rank, "classify": cmd_classify,
+    "engine": cmd_engine, "speed": cmd_speed, "tune": cmd_tune,
 }
 
 

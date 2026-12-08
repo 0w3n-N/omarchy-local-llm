@@ -26,7 +26,7 @@ Panel {
   // What the icon's lower (attention) triangle shows (see LlmIcon.qml).
   readonly property string iconMode: {
     if (!llm.serverOn) return "stopped"
-    if (!llm.online || llm.anyLoading) return llm.online ? "loading" : "idle"
+    if (llm.anyLoading) return "loading"
     if (!llm.loadedModel) return "idle"
     if (llm.thinking) return "thinking"
     if (llm.loadedAsleep) return "asleep"
@@ -38,9 +38,10 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  // The icon's upper triangle (VRAM gauge) takes a second colour from the
-  // theme: "ch2" from the theme's scope.json when it ships one, otherwise the
-  // theme's cyan/blue. Re-read whenever the theme changes.
+  // The icon's upper half (VRAM gauge) takes cool colours from the theme, so
+  // it sits apart from the bar colour the attention half (the model at work)
+  // is drawn in: "ch3" -> blue -> "ch2" from the theme's scope.json when it
+  // ships one, otherwise the theme's blue -> cyan. Re-read whenever the theme changes.
   readonly property string themeDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/current"
   property var themeScope: ({})
   property var themeColors: ({})
@@ -48,16 +49,17 @@ Panel {
     var v = String(value || "")
     return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(v) ? v : fallback
   }
-  // Gradient low -> mid -> high (cyan -> green -> yellow on most themes). The
-  // high end is also the "card nearly full" colour: yellow stands out on pink
-  // and purple themes where red blends in.
-  readonly property color gaugeColor: hexOr(themeScope.ch2, hexOr(themeColors.cyan, hexOr(themeColors.blue, Commons.Color.accent)))
-  readonly property color gaugeMid: hexOr(themeColors.green, hexOr(themeScope.ch3, gaugeColor))
+  // Gradient low -> mid -> high (violet -> periwinkle -> cyan on most themes).
+  // "Card nearly full" has a colour of its own: yellow stands out on pink and
+  // purple themes where red blends in.
+  readonly property color gaugeColor: hexOr(themeScope.ch3, hexOr(themeColors.blue, Commons.Color.accent))
+  readonly property color gaugeMid: hexOr(themeColors.blue, hexOr(themeColors.bright_blue, gaugeColor))
+  readonly property color gaugeHigh: hexOr(themeScope.ch2, hexOr(themeColors.cyan, gaugeMid))
   readonly property color warnColor: hexOr(themeScope.ch4, hexOr(themeColors.yellow, hexOr(themeScope.orange, hexOr(themeColors.orange, Commons.Color.urgent))))
   // The gauge colour for a share of VRAM (what the icon's tip shows).
   function vramColor(frac) {
     var f = Math.max(0, Math.min(1, frac))
-    var a = f < 0.5 ? gaugeColor : gaugeMid, b = f < 0.5 ? gaugeMid : warnColor, t = f < 0.5 ? f * 2 : (f - 0.5) * 2
+    var a = f < 0.5 ? gaugeColor : gaugeMid, b = f < 0.5 ? gaugeMid : gaugeHigh, t = f < 0.5 ? f * 2 : (f - 0.5) * 2
     return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1)
   }
 
@@ -86,11 +88,11 @@ Panel {
 
   function barTooltip() {
     if (!llm.polled) return ""
-    if (!llm.online) return llm.installed ? strings.t("tip.stopped") : strings.t("tip.notSetUp")
+    if (!llm.online && !llm.loadedModel) return llm.installed ? strings.t("tip.stopped") : strings.t("tip.notSetUp")
     if (!llm.loadedModel) return strings.t("tip.idle")
     var state = llm.thinking ? strings.t("tip.generating")
       : llm.loadedAsleep ? strings.t("tip.asleep") : strings.t("tip.ready")
-    var line = strings.t("tip.model").arg(plain(llm.loadedModel.id)).arg(state)
+    var line = strings.t("tip.model").arg(plain(root.modelLabel(llm.loadedModel))).arg(state)
     if (llm.vramMiB >= 0 && llm.gpuTotalMiB > 0)
       line += "\n" + strings.t("tip.vram").arg(gib(llm.vramMiB)).arg(gib(llm.gpuTotalMiB))
     if (llm.gpuNearlyFull) line += "\n" + strings.t("tip.full")
@@ -102,7 +104,7 @@ Panel {
     { glyph: "󰇚", key: "action.pull", run: function() { llm.runCli("pull"); root.close() } },
     { glyph: "󰍛", key: "action.llmfit", run: function() { llm.runCli("fit"); root.close() } },
     { glyph: "󰖟", key: "action.webui", run: function() { llm.openWebUi(); root.close() } },
-    { glyph: "󰏫", key: "action.presets", run: function() { llm.runCli("edit"); root.close() } },
+    { glyph: "󰏫", key: "action.presets", run: function() { llm.openPresets(); root.close() } },
     { glyph: "󰦪", key: "action.logs", run: function() { llm.runCli("logs"); root.close() } },
     { glyph: "󰆍", key: "action.sandbox", run: function() { llm.runCli("sandbox shell"); root.close() } }
   ]
@@ -124,12 +126,31 @@ Panel {
       return strings.t("hero.stopped")
     }
     for (var i = 0; i < llm.models.length; i++)
-      if (llm.statusOf(llm.models[i]) === "loading") return strings.t("hero.loading").arg(llm.models[i].id)
-    if (llm.loadedModel && llm.thinking) return strings.t("hero.thinking").arg(llm.loadedModel.id)
+      if (llm.statusOf(llm.models[i]) === "loading") return strings.t("hero.loading").arg(modelLabel(llm.models[i]))
+    if (llm.loadedModel && llm.thinking) return strings.t("hero.thinking").arg(modelLabel(llm.loadedModel))
     if (llm.loadedModel) return llm.loadedAsleep
-      ? strings.t("hero.asleep").arg(llm.loadedModel.id)
-      : strings.t("hero.serving").arg(llm.loadedModel.id)
+      ? strings.t("hero.asleep").arg(modelLabel(llm.loadedModel))
+      : strings.t("hero.serving").arg(modelLabel(llm.loadedModel))
     return strings.tn("hero.idle", llm.models.length).arg(Commons.I18n.formatNumber(llm.models.length))
+  }
+
+  function modelLabel(m) {
+    return m ? (m.engine ? m.name : m.id) : ""
+  }
+
+  // 262144 -> "256K", 1048576 -> "1M"
+  function ctxLabel(n) {
+    if (!(n > 0)) return ""
+    if (n >= 1048576 && n % 1048576 === 0) return Commons.I18n.formatNumber(n / 1048576, 0) + "M"
+    return Commons.I18n.formatNumber(Math.round(n / 1024), 0) + "K"
+  }
+
+  // Context the model runs with and the speed measured at that size (n/a until it has run at it).
+  function ctxSpeedText(id, ctx) {
+    if (!(ctx > 0)) return ""
+    var tps = llm.speedAt(id, ctx)
+    return strings.t("model.ctx").arg(ctxLabel(ctx)) + " · "
+      + (tps >= 0 ? strings.t("model.tps").arg(Commons.I18n.formatNumber(tps, tps < 10 ? 1 : 0)) : strings.t("model.tpsNone"))
   }
 
   function statusText(m) {
@@ -137,6 +158,9 @@ Panel {
     var parts = [strings.t("status." + st)]
     if (st === "loaded" && llm.vramMiB >= 0)
       parts[0] = strings.t("status.loadedVram").arg(gib(llm.vramMiB))
+    var cs = ctxSpeedText(m.id, m.ctx)
+    if (cs !== "") parts.push(cs)
+    if (m.engine) parts.push(strings.t("model.engine"))
     // score and size first, so they survive when a narrow panel cuts the line short
     var r = llm.rankOf(m)
     if (r) parts.push(r.failed ? strings.t("rank.failed")
@@ -270,7 +294,8 @@ Panel {
           color: root.barForeground
           gaugeLow: root.gaugeColor
           gaugeMid: root.gaugeMid
-          gaugeHigh: root.warnColor
+          gaugeHigh: root.gaugeHigh
+          gaugeWarn: root.warnColor
           gauge: llm.vramFraction
           warn: llm.gpuNearlyFull
           mode: root.iconMode
@@ -319,6 +344,10 @@ Panel {
         else if (k === "e") root.actions[3].run()
         else if (k === "l") root.actions[4].run()
         else if (k === "b") root.actions[5].run()
+        else if (k === "t" && root.focusSection === "models" && llm.models.length > 0) {
+          root.ensureCursor()
+          llm.openTune(llm.models[root.modelIndex])
+        }
       }
 
       Flickable {
@@ -358,7 +387,8 @@ Panel {
                   color: root.foreground
                   gaugeLow: root.gaugeColor
                   gaugeMid: root.gaugeMid
-                  gaugeHigh: root.warnColor
+                  gaugeHigh: root.gaugeHigh
+                  gaugeWarn: root.warnColor
                   gauge: llm.vramFraction
                   warn: llm.gpuNearlyFull
                   mode: root.iconMode
@@ -419,12 +449,12 @@ Panel {
 
               Row {
                 spacing: Style.space(5)
-                Text { textFormat: Text.PlainText; text: "◣"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; text: "▼"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
                 Text { textFormat: Text.PlainText; text: strings.t("legend.attention"); color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
               }
               Row {
                 spacing: Style.space(5)
-                Text { textFormat: Text.PlainText; text: "◥"; color: llm.gpuNearlyFull ? root.warnColor : root.vramColor(llm.vramFraction); font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; text: "▲"; color: llm.gpuNearlyFull ? root.warnColor : root.vramColor(llm.vramFraction); font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
                 Text { textFormat: Text.PlainText; text: strings.t("legend.vram"); color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
               }
             }
@@ -443,12 +473,12 @@ Panel {
           }
 
           PanelSeparator {
-            visible: llm.online
+            visible: llm.online || llm.engineModels.length > 0
             foreground: root.foreground
           }
 
           Column {
-            visible: llm.online
+            visible: llm.online || llm.engineModels.length > 0
             width: parent.width
             spacing: Style.space(10)
 
@@ -478,12 +508,22 @@ Panel {
 
               Repeater {
                 model: llm.models
-                ModelRow {
+                Column {
+                  id: rowBlock
                   required property var modelData
                   required property int index
                   width: modelColumn.width
-                  entry: modelData
-                  rowIndex: index
+                  spacing: Style.space(4)
+                  ModelRow {
+                    width: parent.width
+                    entry: rowBlock.modelData
+                    rowIndex: rowBlock.index
+                  }
+                  TuneEditor {
+                    width: parent.width
+                    visible: llm.tuneId !== "" && llm.tuneId === rowBlock.modelData.id
+                    entry: rowBlock.modelData
+                  }
                 }
               }
             }
@@ -582,7 +622,7 @@ Panel {
         Text {
           textFormat: Text.PlainText
           Layout.fillWidth: true
-          text: row.entry ? row.entry.id : ""
+          text: root.modelLabel(row.entry)
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
@@ -601,12 +641,209 @@ Panel {
       }
 
       PanelActionButton {
+        iconText: "󰒓"
+        tooltipText: strings.t("tune.open")
+        foreground: llm.tuneId === (row.entry ? row.entry.id : "") ? root.accent : root.foreground
+        fontFamily: root.fontFamily
+        Layout.alignment: Qt.AlignVCenter
+        onClicked: llm.openTune(row.entry)
+      }
+
+      PanelActionButton {
         iconText: row.isOn ? "󰓛" : "󰐊"
         tooltipText: row.isOn ? strings.t("model.unload") : strings.t("model.load")
         foreground: root.foreground
         fontFamily: root.fontFamily
         Layout.alignment: Qt.AlignVCenter
         onClicked: llm.toggleModel(row.entry)
+      }
+    }
+  }
+
+  // A model's settings: each one steps through the choices `lllm tune` offers;
+  // Apply writes the changed ones (presets.ini for the router's models, the
+  // personal recipe for the engine's) and reloads the model if it runs.
+  component TuneEditor: Column {
+    id: editor
+    property var entry: null
+    readonly property var info: llm.tuneInfo
+    // key -> index into that param's choices, while editing
+    property var picks: ({})
+    spacing: Style.space(6)
+    leftPadding: Style.space(10)
+    rightPadding: Style.space(10)
+    bottomPadding: Style.space(4)
+
+    onInfoChanged: {
+      var p = ({})
+      if (info) for (var i = 0; i < info.params.length; i++) p[info.params[i].key] = info.params[i].start
+      picks = p
+    }
+
+    function pick(param) {
+      var i = picks[param.key]
+      return param.choices[i === undefined ? param.start : i]
+    }
+    function step(param, d) {
+      var p = Object.assign({}, picks)
+      var i = (p[param.key] === undefined ? param.start : p[param.key]) + d
+      p[param.key] = Math.max(0, Math.min(param.choices.length - 1, i))
+      picks = p
+    }
+    function changed() {
+      var out = ({})
+      if (!info) return out
+      for (var i = 0; i < info.params.length; i++) {
+        var param = info.params[i]
+        var v = pick(param)
+        if (v !== param.choices[param.start]) out[param.key] = v
+      }
+      return out
+    }
+    function valueText(key, v) {
+      if (v === null || v === undefined) return strings.t("tune.default")
+      if (key === "ctx") return root.ctxLabel(v)
+      if (key === "moe") return v === 0 ? strings.t("tune.off") : strings.t("tune.mib").arg(Commons.I18n.formatNumber(v, 0))
+      if (key === "kv") return String(v)
+      if (key === "top_k") return v === 0 ? strings.t("tune.off") : Commons.I18n.formatNumber(v, 0)
+      return Commons.I18n.formatNumber(v, key === "top_p" ? 2 : 1)
+    }
+    readonly property var ctxParam: {
+      if (!info) return null
+      for (var i = 0; i < info.params.length; i++) if (info.params[i].key === "ctx") return info.params[i]
+      return null
+    }
+    readonly property int chosenCtx: ctxParam ? Number(pick(ctxParam)) || 0 : 0
+    readonly property bool dirty: Object.keys(changed()).length > 0
+
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width - editor.leftPadding - editor.rightPadding
+      visible: text !== ""
+      text: llm.tuneApplying ? (editor.entry && editor.entry.engine ? strings.t("tune.applyingEngine") : strings.t("tune.applying"))
+        : llm.tuneLoading && !editor.info ? strings.t("tune.reading") : ""
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Repeater {
+      model: editor.info ? editor.info.params : []
+      Item {
+        id: paramRow
+        required property var modelData
+        width: editor.width - editor.leftPadding - editor.rightPadding
+        implicitHeight: Math.max(paramLabel.implicitHeight, stepper.implicitHeight)
+        readonly property int at: editor.picks[modelData.key] === undefined ? modelData.start : editor.picks[modelData.key]
+
+        Text {
+          id: paramLabel
+          textFormat: Text.PlainText
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t("tune." + paramRow.modelData.key)
+          color: root.foreground
+          opacity: 0.7
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Row {
+          id: stepper
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
+          PanelActionButton {
+            iconText: "󰅁"
+            tooltipText: strings.t("tune.less")
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            enabled: paramRow.at > 0 && !llm.tuneApplying && !!editor.info && editor.info.editable !== false
+            onClicked: editor.step(paramRow.modelData, -1)
+          }
+          Text {
+            textFormat: Text.PlainText
+            width: Style.space(64)
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignHCenter
+            text: editor.valueText(paramRow.modelData.key, paramRow.modelData.choices[paramRow.at])
+            color: paramRow.at !== paramRow.modelData.start ? root.accent : root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+          PanelActionButton {
+            iconText: "󰅂"
+            tooltipText: strings.t("tune.more")
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            enabled: paramRow.at < paramRow.modelData.choices.length - 1 && !llm.tuneApplying && !!editor.info && editor.info.editable !== false
+            onClicked: editor.step(paramRow.modelData, 1)
+          }
+        }
+      }
+    }
+
+    // What the chosen context size has run at before: measured, or n/a.
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width - editor.leftPadding - editor.rightPadding
+      visible: editor.chosenCtx > 0
+      text: {
+        if (!editor.info || editor.chosenCtx <= 0) return ""
+        var tps = llm.speedAt(editor.info.id, editor.chosenCtx)
+        if (tps < 0 && editor.info.speed[String(editor.chosenCtx)] !== undefined) tps = editor.info.speed[String(editor.chosenCtx)]
+        return strings.t("tune.speedAt").arg(root.ctxLabel(editor.chosenCtx))
+          .arg(tps >= 0 ? strings.t("model.tps").arg(Commons.I18n.formatNumber(tps, tps < 10 ? 1 : 0)) : strings.t("model.tpsNone"))
+      }
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width - editor.leftPadding - editor.rightPadding
+      visible: !!editor.info && !llm.tuneApplying
+      text: !editor.info ? "" : !editor.info.editable ? strings.t("tune.packaged")
+        : editor.info.engine ? strings.t("tune.noteEngine") : strings.t("tune.noteRouter")
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width - editor.leftPadding - editor.rightPadding
+      visible: llm.tuneError !== ""
+      text: llm.tuneError
+      color: root.urgent
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Row {
+      spacing: Style.space(8)
+      visible: !!editor.info || llm.tuneError !== ""
+      Button {
+        text: editor.entry && editor.entry.engine ? strings.t("tune.applyLoad") : strings.t("tune.apply")
+        bordered: true
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        enabled: !!editor.info && editor.dirty && !llm.tuneApplying
+        onClicked: llm.applyTune(editor.changed())
+      }
+      Button {
+        text: strings.t("tune.cancel")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        enabled: !llm.tuneApplying
+        onClicked: llm.closeTune()
       }
     }
   }

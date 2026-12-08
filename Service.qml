@@ -35,7 +35,12 @@ Item {
   readonly property string rankPath: (Quickshell.env("XDG_CACHE_HOME") || Quickshell.env("HOME") + "/.cache") + "/local-llm/rank.json"
   readonly property bool sortByScore: setting("modelOrder", "score") !== "server"
   property var rank: ({})          // { id: { score, measured, failed, tps, quiz, sizeGb } }
-  property var models: []          // [{ id, status, vision, aliases }]
+  property var models: []          // [{ id, status, vision, aliases, ctx, engine?, name? }]: engine models, then the router's
+  property var serverModels: []    // the router's (:port) models, already sorted
+  // Text models set up in Omarchy's own model engine (`omarchy models`), read
+  // through `lllm engine --json`. They load into the same card, so the panel
+  // shows and toggles them beside the router's: entries carry engine: true.
+  property var engineModels: []
   property int vramMiB: -1         // llama-server VRAM, -1 = unknown
   property int gpuUsedMiB: 0       // whole GPU, every process
   property int gpuTotalMiB: 0
@@ -110,7 +115,11 @@ Item {
       if (Array.isArray(m.aliases))
         for (var j = 0; j < m.aliases.length && aliases.length < 4; j++)
           if (typeof m.aliases[j] === "string") aliases.push(clip(m.aliases[j], 60))
-      out.push({ id: m.id, status: st, vision: args.indexOf("--mmproj") !== -1, aliases: aliases })
+      // The context the model runs with: the router passes the preset's --ctx-size.
+      var ci = args.indexOf("--ctx-size")
+      var ctx = ci >= 0 && ci + 1 < args.length ? parseInt(String(args[ci + 1]), 10) : 0
+      out.push({ id: m.id, status: st, vision: args.indexOf("--mmproj") !== -1, aliases: aliases,
+                 ctx: isFinite(ctx) && ctx > 0 && ctx <= 16777216 ? ctx : 0 })
     }
     return out
   }
@@ -155,10 +164,27 @@ Item {
     return keyed.map(function(k) { return k.m })
   }
 
-  onSortByScoreChanged: models = sorted(models)
-  onRankChanged: models = sorted(models)
+  onSortByScoreChanged: applyModels(serverModels)
+  onRankChanged: applyModels(serverModels)
 
-  function applyModels(list) {
+  function parseEngine(raw) {
+    var parsed
+    try { parsed = JSON.parse(raw) } catch (e) { return [] }
+    if (!parsed || !Array.isArray(parsed.models)) return []
+    var known = { "loaded": 1, "unloaded": 1, "loading": 1, "unloading": 1, "failed": 1 }
+    var out = []
+    for (var i = 0; i < parsed.models.length && out.length < 50; i++) {
+      var m = parsed.models[i]
+      if (!m || typeof m.id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(m.id)) continue
+      var ctx = typeof m.ctx === "number" && isFinite(m.ctx) && m.ctx > 0 && m.ctx <= 16777216 ? Math.round(m.ctx) : 0
+      out.push({ id: m.id, name: clip(m.name || m.id, 80), engine: true, vision: false, aliases: [],
+                 ctx: ctx, status: known[m.status] ? m.status : "unloaded" })
+    }
+    return out
+  }
+
+  function rebuildModels() {
+    var list = engineModels.concat(serverModels)
     // Drop optimistic entries once the server agrees (or the model vanished).
     var next = ({})
     for (var id in pending) {
@@ -171,7 +197,17 @@ Item {
       if (!done && m.status !== "failed") next[id] = pending[id]
     }
     pending = next
-    models = sorted(list)
+    models = list
+  }
+
+  function applyModels(list) {
+    serverModels = sorted(list)
+    rebuildModels()
+  }
+
+  function applyEngine(list) {
+    engineModels = list
+    rebuildModels()
   }
 
   function post(path, modelId) {
@@ -189,14 +225,46 @@ Item {
     pendingTimeout.restart()
   }
 
+  // A router load queued behind stopping an engine model (one card, one model).
+  property string _loadAfterEngineStop: ""
+
+  function engineAction(verb, id) {
+    if (engineActionProcess.running) return
+    engineActionProcess.command = [cliPath, "engine", verb, id]
+    engineActionProcess.running = true
+  }
+
   function loadModel(m) {
-    if (!m || !online) return
+    if (!m) return
+    if (m.engine) {
+      // `lllm engine start` unloads the router's model first, then makes room.
+      if (engineActionProcess.running) return
+      if (loadedModel && !loadedModel.engine) setPending(loadedModel.id, "unloading")
+      setPending(m.id, "loading")
+      engineAction("start", m.id)
+      return
+    }
+    if (!online) return
     setPending(m.id, "loading")
+    if (loadedModel && loadedModel.engine) {
+      if (engineActionProcess.running) return
+      setPending(loadedModel.id, "unloading")
+      _loadAfterEngineStop = m.id
+      engineAction("stop", loadedModel.id)
+      return
+    }
     post("/models/load", m.id)
   }
 
   function unloadModel(m) {
-    if (!m || !online) return
+    if (!m) return
+    if (m.engine) {
+      if (engineActionProcess.running) return
+      setPending(m.id, "unloading")
+      engineAction("stop", m.id)
+      return
+    }
+    if (!online) return
     setPending(m.id, "unloading")
     post("/models/unload", m.id)
   }
@@ -228,10 +296,185 @@ Item {
 
   // Run a subcommand of the bundled CLI in a floating terminal. `sub` is
   // always one of the fixed words below, never external text.
+  // presets.ini in the user's default editor, in a window of its own (a terminal
+  // editor gets its own terminal). Saving it reloads the server's presets.
+  readonly property string presetsPath: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/local-llm/presets.ini"
+  function openPresets() {
+    Quickshell.execDetached(["bash", "-c",
+      'if [ -f "$1" ]; then exec omarchy-launch-editor "$1"; else exec omarchy-launch-floating-terminal-with-presentation "$2 edit"; fi',
+      "open-presets", presetsPath, "'" + cliPath.replace(/'/g, "'\\''") + "'"])
+  }
+
   function runCli(sub) {
     if (!/^(setup|pull|fit|edit|logs|sandbox shell)$/.test(sub)) return
     var quoted = "'" + cliPath.replace(/'/g, "'\\''") + "'"
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", quoted + " " + sub])
+  }
+
+  // ---- measured speed per model and context size (`lllm speed`, from the servers' logs)
+  readonly property string speedPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/local-llm/speed.json"
+  property var speed: ({})          // { model: { ctx: tok/s } }
+
+  function parseSpeed(raw) {
+    var parsed
+    try { parsed = JSON.parse(raw) } catch (e) { return ({}) }
+    var src = parsed && typeof parsed.models === "object" && parsed.models !== null ? parsed.models : {}
+    var out = ({})
+    var n = 0
+    for (var id in src) {
+      if (id.length > 200 || ++n > 500 || typeof src[id] !== "object" || src[id] === null) continue
+      var by = ({})
+      for (var c in src[id]) {
+        var r = src[id][c]
+        if (/^\d{1,8}$/.test(c) && r && typeof r.tps === "number" && isFinite(r.tps) && r.tps > 0) by[c] = r.tps
+      }
+      out[id] = by
+    }
+    return out
+  }
+
+  // tok/s measured for a model at a context size, or -1 when it never ran at that size.
+  function speedAt(id, ctx) {
+    var by = speed[id]
+    return by && ctx > 0 && by[String(ctx)] !== undefined ? by[String(ctx)] : -1
+  }
+
+  function updateSpeed() { if (!speedProcess.running) speedProcess.running = true }
+
+  // A generation just finished, or another model came in: fold its timings in.
+  onThinkingChanged: if (!thinking) updateSpeed()
+
+  // ---- per-model settings (`lllm tune`): one model's editor open at a time
+  property string tuneId: ""
+  property var tuneInfo: null       // what `lllm tune <id> --json` printed, checked
+  property string tuneError: ""
+  readonly property bool tuneLoading: tuneReadProcess.running
+  readonly property bool tuneApplying: tuneApplyProcess.running
+
+  function openTune(m) {
+    if (!m || tuneApplyProcess.running) return
+    if (tuneId === m.id) { closeTune(); return }
+    tuneId = m.id
+    tuneInfo = null
+    tuneError = ""
+    readTune()
+  }
+
+  // One read at a time; a read for a model whose editor closed meanwhile is
+  // dropped and the open one is read next.
+  property string _tuneReadFor: ""
+  function readTune() {
+    if (tuneReadProcess.running || tuneId === "") return
+    _tuneReadFor = tuneId
+    tuneReadProcess.command = [cliPath, "tune", tuneId, "--json"]
+    tuneReadProcess.running = true
+  }
+
+  function closeTune() {
+    if (tuneApplyProcess.running) return
+    tuneId = ""
+    tuneInfo = null
+    tuneError = ""
+  }
+
+  function parseTune(raw, id) {
+    var parsed
+    try { parsed = JSON.parse(raw) } catch (e) { return null }
+    if (!parsed || parsed.id !== id || !Array.isArray(parsed.params)) return null
+    var keys = { "ctx": 1, "kv": 1, "temp": 1, "top_p": 1, "top_k": 1, "moe": 1 }
+    var ok = function(v) {
+      return v === null || (typeof v === "number" && isFinite(v)) || (typeof v === "string" && /^[a-z0-9_]{1,12}$/.test(v))
+    }
+    var params = []
+    for (var i = 0; i < parsed.params.length && i < 8; i++) {
+      var p = parsed.params[i]
+      if (!p || !keys[p.key] || !Array.isArray(p.choices) || !ok(p.value)) continue
+      var choices = p.choices.filter(ok).slice(0, 40)
+      var at = choices.indexOf(p.value)
+      if (at < 0) continue
+      params.push({ key: p.key, choices: choices, start: at })
+    }
+    var speeds = ({})
+    if (parsed.speed && typeof parsed.speed === "object")
+      for (var c in parsed.speed)
+        if (/^\d{1,8}$/.test(c) && parsed.speed[c] && typeof parsed.speed[c].tps === "number") speeds[c] = parsed.speed[c].tps
+    return { id: id, engine: parsed.kind === "engine", editable: parsed.editable === true, params: params, speed: speeds }
+  }
+
+  // values: { key: chosen value } for the settings that changed.
+  function applyTune(values) {
+    if (!tuneInfo || tuneApplyProcess.running) return
+    var args = []
+    for (var k in values) {
+      var v = values[k]
+      if (!/^(ctx|kv|temp|top_p|top_k|moe)$/.test(k)) continue
+      if (v !== null && typeof v !== "number" && !/^[a-z0-9_]{1,12}$/.test(String(v))) continue
+      args.push(k + "=" + (v === null ? "default" : String(v)))
+    }
+    if (args.length === 0) { closeTune(); return }
+    tuneError = ""
+    var m = null
+    for (var i = 0; i < models.length; i++) if (models[i].id === tuneInfo.id) m = models[i]
+    // An engine model starts with its new settings; a loaded router model reloads.
+    if (m && (tuneInfo.engine || statusOf(m) === "loaded" || statusOf(m) === "sleeping")) {
+      if (tuneInfo.engine && loadedModel && loadedModel.id !== m.id) setPending(loadedModel.id, "unloading")
+      setPending(m.id, "loading")
+    }
+    tuneApplyProcess.command = [cliPath, "tune", tuneInfo.id, "set"].concat(args)
+    tuneApplyProcess.running = true
+  }
+
+  Process {
+    id: tuneReadProcess
+    command: []
+    stdout: StdioCollector { id: tuneReadOut; waitForEnd: true }
+    stderr: StdioCollector { id: tuneReadErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      var id = root._tuneReadFor
+      if (root.tuneId === "") return
+      if (id !== root.tuneId) { root.readTune(); return }
+      var info = exitCode === 0 ? root.parseTune(String(tuneReadOut.text || ""), id) : null
+      root.tuneInfo = info
+      if (!info) {
+        var lines = String(tuneReadErr.text || "").trim().split("\n")
+        root.tuneError = root.clip(lines[lines.length - 1] || "lllm tune failed", 160)  // i18n: ignore
+      }
+    }
+  }
+
+  Process {
+    id: tuneApplyProcess
+    command: []
+    stderr: StdioCollector { id: tuneApplyErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.pending = ({})
+        var lines = String(tuneApplyErr.text || "").trim().split("\n")
+        root.tuneError = root.clip(lines[lines.length - 1] || ("lllm tune failed (exit " + exitCode + ")"), 160)  // i18n: ignore
+      } else {
+        root.tuneId = ""
+        root.tuneInfo = null
+        root.tuneError = ""
+      }
+      if (!engineProcess.running) engineProcess.running = true
+      root.refresh()
+      root.updateSpeed()
+    }
+  }
+
+  Process {
+    id: speedProcess
+    command: [root.cliPath, "speed"]
+  }
+
+  FileView {
+    id: speedView
+    path: root.speedPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.speed = root.parseSpeed(String(text() || ""))
+    onLoadFailed: root.speed = ({})
   }
 
   FileView {
@@ -261,10 +504,11 @@ Item {
     repeat: true
     running: true
     triggeredOnStart: true
-    onTriggered: root.refresh()
+    onTriggered: { root.refresh(); if (!engineProcess.running) engineProcess.running = true }
   }
 
-  onWatchingChanged: if (watching) { refresh(true); vramTimer.restart() }
+  onWatchingChanged: if (watching) { refresh(true); vramTimer.restart(); updateSpeed() } else closeTune()
+  Component.onCompleted: updateSpeed()
 
   Timer {
     // Feeds the VRAM gauge in the bar icon, so it runs with the panel closed
@@ -273,7 +517,7 @@ Item {
     interval: root.watching ? 2000 : 5000
     repeat: true
     triggeredOnStart: true
-    running: root.online && root.loadedModel !== null
+    running: root.loadedModel !== null
     onTriggered: if (!vramProcess.running) vramProcess.running = true
     onRunningChanged: if (!running) { root.vramMiB = -1; root.gpuUsedMiB = 0 }
   }
@@ -310,10 +554,44 @@ Item {
         }
       }
       root.online = false
-      root.models = []
-      root.pending = ({})
+      root.serverModels = []
+      var keep = ({})
+      for (var id in root.pending)
+        for (var k = 0; k < root.engineModels.length; k++)
+          if (root.engineModels[k].id === id) keep[id] = root.pending[id]
+      root.pending = keep
+      root.rebuildModels()
       if (root.desiredServer === 0) root.desiredServer = -1
       if (!unitStateProcess.running) unitStateProcess.running = true
+    }
+  }
+
+  Process {
+    id: engineProcess
+    command: [root.cliPath, "engine", "--json"]
+    stdout: StdioCollector { id: engineOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      root.applyEngine(exitCode === 0 ? root.parseEngine(String(engineOut.text || "")) : [])
+    }
+  }
+
+  Process {
+    id: engineActionProcess
+    command: []
+    stderr: StdioCollector { id: engineErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      var next = root._loadAfterEngineStop
+      root._loadAfterEngineStop = ""
+      if (exitCode !== 0) {
+        root.pending = ({})
+        var lines = String(engineErr.text || "").trim().split("\n")
+        root.lastError = root.clip(lines[lines.length - 1] || ("omarchy-models failed (exit " + exitCode + ")"), 160)  // i18n: ignore
+      } else {
+        root.lastError = ""
+        if (next !== "") root.post("/models/load", next)
+      }
+      if (!engineProcess.running) engineProcess.running = true
+      root.refresh()
     }
   }
 
@@ -397,7 +675,7 @@ Item {
     interval: 1000
     repeat: true
     triggeredOnStart: true
-    running: root.online && root.loadedModel !== null
+    running: root.loadedModel !== null
     onRunningChanged: if (!running) { root.thinking = false; root._childPids = []; root._lastTicks = ({}) }
     onTriggered: {
       if (root._childPids.length === 0) { if (!pidProcess.running) pidProcess.running = true; return }
@@ -413,12 +691,15 @@ Item {
   // itself is a fresh object after every poll, so key on the id.)
   readonly property string loadedId: loadedModel ? loadedModel.id : ""
   property int _idleSamples: 0
-  onLoadedIdChanged: { _childPids = []; _lastTicks = ({}); thinking = false }
+  onLoadedIdChanged: { _childPids = []; _lastTicks = ({}); thinking = false; updateSpeed() }
 
   Process {
     id: pidProcess
-    // Fixed command; no external values are interpolated.
-    command: ["sh", "-c", "pgrep -P \"$(systemctl --user show -p MainPID --value local-llm.service)\""]
+    // Fixed commands; no external values are interpolated. An engine model's
+    // server is the process in its unit's container cgroup.
+    command: root.loadedModel && root.loadedModel.engine
+      ? ["sh", "-c", "cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/app-models.slice/omarchy-agent-local-model-*.service/libpod-payload-*/cgroup.procs 2>/dev/null"]
+      : ["sh", "-c", "pgrep -P \"$(systemctl --user show -p MainPID --value local-llm.service)\""]
     stdout: StdioCollector { id: pidOut; waitForEnd: true }
     onExited: {
       var pids = []
