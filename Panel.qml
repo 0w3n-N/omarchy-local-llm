@@ -25,8 +25,9 @@ Panel {
 
   // What the icon's lower (attention) triangle shows (see LlmIcon.qml).
   readonly property string iconMode: {
-    if (!llm.serverOn) return "stopped"
+    // An engine model can be loading or serving while the router is off.
     if (llm.anyLoading) return "loading"
+    if (!llm.serverOn && !llm.loadedModel) return "stopped"
     if (!llm.loadedModel) return "idle"
     if (llm.thinking) return "thinking"
     if (llm.loadedAsleep) return "asleep"
@@ -700,18 +701,11 @@ Panel {
     id: editor
     property var entry: null
     readonly property var info: llm.tuneInfo
-    // key -> index into that param's choices, while editing
-    property var picks: ({})
+    readonly property var picks: llm.tunePicks
     spacing: Style.space(6)
     leftPadding: Style.space(10)
     rightPadding: Style.space(10)
     bottomPadding: Style.space(4)
-
-    onInfoChanged: {
-      var p = ({})
-      if (info) for (var i = 0; i < info.params.length; i++) p[info.params[i].key] = info.params[i].start
-      picks = p
-    }
 
     function pick(param) {
       var i = picks[param.key]
@@ -721,7 +715,7 @@ Panel {
       var p = Object.assign({}, picks)
       var i = (p[param.key] === undefined ? param.start : p[param.key]) + d
       p[param.key] = Math.max(0, Math.min(param.choices.length - 1, i))
-      picks = p
+      llm.tunePicks = p
     }
     function changed() {
       var out = ({})
@@ -769,6 +763,8 @@ Panel {
         width: editor.width - editor.leftPadding - editor.rightPadding
         implicitHeight: Math.max(paramLabel.implicitHeight, stepper.implicitHeight)
         readonly property int at: editor.picks[modelData.key] === undefined ? modelData.start : editor.picks[modelData.key]
+        // A packaged recipe can't be edited, but its shipped context sizes can be picked.
+        readonly property bool stepable: !!editor.info && (editor.info.editable || modelData.key === "ctx")
 
         Text {
           id: paramLabel
@@ -792,7 +788,7 @@ Panel {
             tooltipText: strings.t("tune.less")
             foreground: root.foreground
             fontFamily: root.fontFamily
-            enabled: paramRow.at > 0 && !llm.tuneApplying && !!editor.info && editor.info.editable !== false
+            enabled: paramRow.at > 0 && !llm.tuneApplying && paramRow.stepable
             onClicked: editor.step(paramRow.modelData, -1)
           }
           Text {
@@ -810,7 +806,7 @@ Panel {
             tooltipText: strings.t("tune.more")
             foreground: root.foreground
             fontFamily: root.fontFamily
-            enabled: paramRow.at < paramRow.modelData.choices.length - 1 && !llm.tuneApplying && !!editor.info && editor.info.editable !== false
+            enabled: paramRow.at < paramRow.modelData.choices.length - 1 && !llm.tuneApplying && paramRow.stepable
             onClicked: editor.step(paramRow.modelData, 1)
           }
         }

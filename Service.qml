@@ -210,12 +210,21 @@ Item {
     rebuildModels()
   }
 
+  // False when another request is still running: nothing was sent.
   function post(path, modelId) {
-    if (actionProcess.running) return
+    if (actionProcess.running) return false
     actionProcess.command = ["curl", "-sf", "--max-time", "15", "-X", "POST",
                              "-H", "Content-Type: application/json"].concat(authArgs(), [
                              "-d", JSON.stringify({ model: modelId }), baseUrl + path])
     actionProcess.running = true
+    return true
+  }
+
+  function clearPending(id) {
+    if (pending[id] === undefined) return
+    var p = Object.assign({}, pending)
+    delete p[id]
+    pending = p
   }
 
   function setPending(id, value) {
@@ -239,21 +248,22 @@ Item {
     if (m.engine) {
       // `lllm engine start` unloads the router's model first, then makes room.
       if (engineActionProcess.running) return
-      if (loadedModel && !loadedModel.engine) setPending(loadedModel.id, "unloading")
+      // Everything else on the card goes: the router's model, and with --make-room the engine's.
+      if (loadedModel && loadedModel.id !== m.id) setPending(loadedModel.id, "unloading")
       setPending(m.id, "loading")
       engineAction("start", m.id)
       return
     }
     if (!online) return
-    setPending(m.id, "loading")
     if (loadedModel && loadedModel.engine) {
       if (engineActionProcess.running) return
+      setPending(m.id, "loading")
       setPending(loadedModel.id, "unloading")
       _loadAfterEngineStop = m.id
       engineAction("stop", loadedModel.id)
       return
     }
-    post("/models/load", m.id)
+    if (post("/models/load", m.id)) setPending(m.id, "loading")
   }
 
   function unloadModel(m) {
@@ -265,8 +275,7 @@ Item {
       return
     }
     if (!online) return
-    setPending(m.id, "unloading")
-    post("/models/unload", m.id)
+    if (post("/models/unload", m.id)) setPending(m.id, "unloading")
   }
 
   function toggleModel(m) {
@@ -347,6 +356,10 @@ Item {
   // ---- per-model settings (`lllm tune`): one model's editor open at a time
   property string tuneId: ""
   property var tuneInfo: null       // what `lllm tune <id> --json` printed, checked
+  // key -> index into that param's choices, while editing. Kept here rather than in
+  // the editor: the model rows are rebuilt on every poll, and the editor with them.
+  property var tunePicks: ({})
+  onTuneInfoChanged: tunePicks = ({})
   property string tuneError: ""
   readonly property bool tuneLoading: tuneReadProcess.running
   readonly property bool tuneApplying: tuneApplyProcess.running
@@ -588,7 +601,11 @@ Item {
         root.lastError = root.clip(lines[lines.length - 1] || ("omarchy-models failed (exit " + exitCode + ")"), 160)  // i18n: ignore
       } else {
         root.lastError = ""
-        if (next !== "") root.post("/models/load", next)
+        // The router may still be busy with another request: say so rather than spin.
+        if (next !== "" && !root.post("/models/load", next)) {
+          root.clearPending(next)
+          root.lastError = "couldn't load " + root.clip(next, 80) + ": the server was busy, try again"  // i18n: ignore
+        }
       }
       if (!engineProcess.running) engineProcess.running = true
       root.refresh()

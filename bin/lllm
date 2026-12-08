@@ -2718,7 +2718,12 @@ def cmd_engine(args):
             except (OSError, SystemExit, ValueError):
                 pass
             extra = ["--make-room"]
-        sys.exit(subprocess.run(["omarchy-models", args[0], *extra, args[1]]).returncode)
+        limit = 900 if args[0] == "start" else 120
+        try:
+            r = subprocess.run(["omarchy-models", args[0], *extra, args[1]], env=_engine_env(), timeout=limit)
+        except subprocess.TimeoutExpired:
+            die(f"omarchy-models {args[0]} {args[1]} took over {limit // 60} minutes")
+        sys.exit(r.returncode)
     models = engine_models()
     if "--json" in args:
         print(json.dumps({"models": models}))
@@ -2826,6 +2831,7 @@ def speed_update():
             if unit == UNIT:
                 m = _SPAWN_RE.search(msg)
                 if m:
+                    ports.pop(m.group(2), None)  # a reused port counts as the newest
                     ports[m.group(2)] = [m.group(1), None]
                     continue
                 p = _PORT_RE.match(msg)
@@ -2942,8 +2948,33 @@ def _engine_env():
 
 
 # ---- router models: their presets.ini section
+def _preset_canon(key):
+    """A presets.ini key's long flag name: `c`, `ctx_size` and `LLAMA_ARG_CTX_SIZE` all set ctx-size."""
+    k = key.strip().lower().replace("_", "-")
+    if k.startswith("llama-arg-"):
+        k = k[len("llama-arg-"):]
+    return {"c": "ctx-size", "ctk": "cache-type-k", "ctv": "cache-type-v"}.get(k, k)
+
+
+def _preset_canonical(name):
+    """Like _preset, keyed by long flag name: a section's key overrides [*] in any spelling."""
+    import configparser
+
+    cp = configparser.ConfigParser(interpolation=None, strict=False, comment_prefixes=(";", "#"))
+    try:
+        cp.read(PRESETS)
+    except configparser.Error:
+        return {}
+    out = {}
+    for sec in ("*", name):
+        if cp.has_section(sec):
+            for k, v in cp[sec].items():
+                out[_preset_canon(k)] = v
+    return out
+
+
 def _router_tune(name, speed):
-    eff = _preset(name)
+    eff = _preset_canonical(name)
     path = local_models().get(name) or (Path(eff["model"]).expanduser() if eff.get("model") else None)
     ctx_max = None
     if path and path.exists():
@@ -2979,13 +3010,18 @@ def _preset_edit(text, section, changes):
         body = text.rstrip("\n")
         return body + ("\n\n" if body else "") + f"[{section}]\n" + "\n".join(add) + "\n"
     end = next((i for i in range(start + 1, len(lines)) if head.match(lines[i])), len(lines))
-    todo = dict(changes)
+    todo = {_preset_canon(k): v for k, v in changes.items()}
+    done = set()
     out = lines[:start + 1]
     last_setting = start
     for i in range(start + 1, end):
         m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", lines[i])
-        if m and m.group(1) in todo:
-            v = todo.pop(m.group(1))
+        key = _preset_canon(m.group(1)) if m else None
+        if key in done:
+            continue  # the same flag again under another spelling: one value only
+        if key in todo:
+            v = todo.pop(key)
+            done.add(key)
             if v is not None:
                 out.append(f"{m.group(1)} = {v}")
                 last_setting = len(out) - 1
@@ -3082,6 +3118,8 @@ def _engine_tune(rid, speed):
             if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
                 ctx_max = _gguf_ctx(ENGINE_DATA / "blobs/sha256" / sha)
     ctx = status.get("ctx")
+    if ctx is None:  # never started: the recipe's first context size is what it would use
+        ctx = next((v["ctx"] for v in recipe.get("variant") or [] if isinstance(v.get("ctx"), int)), None) or ctx_max
     path = _engine_recipe_path(rid)
     if path is None:
         # A packaged recipe can't be edited: only the context sizes it was measured at.
@@ -3115,6 +3153,36 @@ def _engine_tune(rid, speed):
 
 def _toml_value(v):
     return json.dumps(v) if isinstance(v, str) else repr(v)
+
+
+def _toml_array_span(seg, key):
+    """(start, end) of `key = [ ... ]` in a TOML table's text, or None. The closing
+    bracket is found past strings and comments: args such as -ot patterns hold ']'."""
+    m = re.search(r"(?m)^" + re.escape(key) + r"\s*=\s*\[", seg)
+    if not m:
+        return None
+    depth, i, n = 1, m.end(), len(seg)
+    while i < n:
+        c = seg[i]
+        if c in "\"'":
+            q = seg[i:i + 3] if seg[i:i + 3] in ('"""', "'''") else c
+            i += len(q)
+            while i < n and seg[i:i + len(q)] != q:
+                i += 2 if c == '"' and seg[i] == "\\" else 1
+            i += len(q)
+            continue
+        if c == "#":
+            while i < n and seg[i] != "\n":
+                i += 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return m.start(), i + 1
+        i += 1
+    return None
 
 
 def _recipe_edit(text, values):
@@ -3160,7 +3228,7 @@ def _recipe_edit(text, values):
             spans = block("server")
         s, e = spans[0]
         seg = "\n".join(lines[s:e])
-        m = re.search(r"(?ms)^args\s*=\s*\[(.*?)\]", seg)
+        m = _toml_array_span(seg, "args")
         args = [str(a) for a in (data.get("server") or {}).get("args") or []]
         for name, v in args_changes.items():
             if name in args[:-1]:
@@ -3180,7 +3248,7 @@ def _recipe_edit(text, values):
         if row:
             rows.append(", ".join(row))
         new_args = "args = [" + (",\n        ".join(rows)) + "]"
-        seg = seg[:m.start()] + new_args + seg[m.end():] if m else seg.rstrip("\n") + "\n" + new_args
+        seg = seg[:m[0]] + new_args + seg[m[1]:] if m else seg.rstrip("\n") + "\n" + new_args
         lines[s:e] = seg.split("\n")
     sampling = {k2: values[k1] for k1, k2 in (("temp", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"))
                 if k1 in values}
@@ -3227,6 +3295,17 @@ def _engine_apply(rid, values):
             die(f"{path.name}: {e}")
         if new_text != old_text:
             _write_atomic(path, new_text)
+    ok = False
+    try:
+        _engine_switch(rid, ctx)
+        ok = True
+    finally:
+        if not ok and path and old_text is not None:
+            _write_atomic(path, old_text)  # keep the recipe the model last ran with
+
+
+def _engine_switch(rid, ctx):
+    """Free the card, then start engine model `rid` at context `ctx`; dies on failure."""
     # One card: free it of the router's model and the engine's other models first.
     try:
         if loaded_names():
@@ -3245,8 +3324,6 @@ def _engine_apply(rid, values):
     except subprocess.TimeoutExpired:
         r = subprocess.CompletedProcess(cmd, 124, "", "omarchy-models use took over 15 minutes")
     if r.returncode != 0:
-        if path and old_text is not None:
-            _write_atomic(path, old_text)  # keep the recipe the model last ran with
         lines = (r.stderr.strip() or r.stdout.strip() or f"omarchy-models use failed ({r.returncode})").splitlines()
         die(lines[-1])
     print(f"{rid} runs with context {ctx}")
