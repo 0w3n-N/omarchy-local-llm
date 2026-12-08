@@ -286,21 +286,15 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     tooltipText: root.barTooltip()
+    // The bar scales a custom icon to fit its icon size by the bounds of what
+    // it draws, which for the diamond would shrink it and vary with its state.
+    // The button gets a steady, invisible icon-sized box instead, and the
+    // diamond is drawn over it below at its own size, unscaled.
     iconComponent: Component {
       Item {
-        LlmIcon {
-          x: (parent.width - width) / 2
-          y: (parent.height - height) / 2
-          iconSize: button.iconSize
-          color: root.barForeground
-          gaugeLow: root.gaugeColor
-          gaugeMid: root.gaugeMid
-          gaugeHigh: root.gaugeHigh
-          gaugeWarn: root.warnColor
-          gauge: llm.vramFraction
-          warn: llm.gpuNearlyFull
-          mode: root.iconMode
-        }
+        width: Style.bar.iconSize
+        height: Style.bar.iconSize
+        Rectangle { anchors.fill: parent; color: "transparent" }
       }
     }
     onPressed: function(b) {
@@ -308,6 +302,27 @@ Panel {
       else if (b === Qt.MiddleButton) llm.openWebUi()
       else root.toggle()
     }
+  }
+
+  // The bar icon itself, over the button's placeholder: a little larger than
+  // a glyph (its corners are empty), centred on whole pixels, and following the
+  // button's press feedback and dimming.
+  LlmIcon {
+    id: barIcon
+    x: Math.round((button.width - width) / 2 * dpr) / dpr
+    y: Math.round((button.height - height) / 2 * dpr) / dpr
+    diamond: Style.bar.iconCanvas + 2
+    grid: 4
+    scale: button.pressScale
+    opacity: button.opacity
+    color: root.barForeground
+    gaugeLow: root.gaugeColor
+    gaugeMid: root.gaugeMid
+    gaugeHigh: root.gaugeHigh
+    gaugeWarn: root.warnColor
+    gauge: llm.vramFraction
+    warn: llm.gpuNearlyFull
+    mode: root.iconMode
   }
 
 
@@ -384,6 +399,7 @@ Panel {
               iconComponent: Component {
                 LlmIcon {
                   iconSize: Style.font.display
+                  diamond: Style.font.display * 1.4
                   grid: 5
                   color: root.foreground
                   gaugeLow: root.gaugeColor

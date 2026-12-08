@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell.Hyprland
 import qs.Commons
 import qs.Commons as Commons
 
@@ -51,8 +52,9 @@ Item {
   // Space between cells as a share of a cell.
   readonly property real gapRatio: 0.34
   // The diamond's width and height, a little past iconSize: its corners are
-  // empty, so it reads the size a square of iconSize would.
-  readonly property real diamond: iconSize * 1.2
+  // empty, so it reads the size a square of iconSize would. The item is sized
+  // to what it draws (implicitWidth/Height), so layouts give it its full room.
+  property real diamond: iconSize * 1.2
 
   // Lit and slot looks: [opacity, scale].
   readonly property var lit: [1, 1]
@@ -61,22 +63,34 @@ Item {
   property int step: 0
   property var weights: []      // per lower cell while thinking, mirrored pairs alike
 
-  width: iconSize
-  height: iconSize
-  implicitWidth: iconSize
-  implicitHeight: iconSize
+  // Exactly the drawn extent: from the outermost cells' far corners.
+  readonly property int extentPx: 2 * (grid - 1) * halfPx + cellWPx
+  implicitWidth: extentPx / dpr
+  implicitHeight: extentPx / dpr
 
   // ---- geometry: cell (r, c) of the grid sits at
   //   x = (r + c - (grid - 1)) * half,  y = (r - c) * half
   // from the centre (y grows down), each cell a square turned 45°. half and a
   // cell's width are whole device pixels and the centre is snapped, so every
   // cell lands on the same sub-pixel phase and they all render alike.
-  readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+  // Snapped to the output's real scale: on a fractionally scaled monitor the
+  // shell can draw at a rounded-up ratio (2 for 1.25) that the compositor then
+  // shrinks, so Qt's own ratio would put cells between the screen's pixels.
+  readonly property real dpr: {
+    var name = Screen.name
+    var monitors = Hyprland.monitors ? Hyprland.monitors.values : []
+    for (var i = 0; i < monitors.length; i++)
+      if (monitors[i] && monitors[i].name === name && monitors[i].scale > 0) return monitors[i].scale
+    return Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
+  }
   readonly property real spanCells: (grid - 1) * 2 + 2 / (1 + gapRatio)   // diamond width in halves
-  readonly property int halfPx: Math.max(1, Math.round(diamond * dpr / spanCells))
+  // Rounded down (with a little slack), so at low pixel counts the icon comes
+  // out a touch under its size rather than a whole step over it.
+  readonly property int halfPx: Math.max(1, Math.floor(diamond * dpr / spanCells + 0.2))
   readonly property real half: halfPx / dpr
-  // a cell's width (its diagonal), whole pixels; an odd width centres on a
-  // pixel's middle and an even one on its edge (see matrix.cx), so it's crisp
+  // a cell's width (its diagonal), whole pixels. The extent has the same parity,
+  // so the centre falls on a pixel's middle for an odd width and on an edge for
+  // an even one, and each cell is drawn crisp
   readonly property int cellWPx: Math.max(2, Math.round(2 * halfPx / (1 + gapRatio)))
   readonly property real cellSide: cellWPx / dpr / Math.SQRT2
 
@@ -250,10 +264,8 @@ Item {
   Item {
     id: matrix
     anchors.fill: parent
-    // the centre, on a device-pixel edge, or a pixel's middle for odd-width cells
-    readonly property real phase: (root.cellWPx % 2) * 0.5 / root.dpr
-    readonly property real cx: Math.round(width * root.dpr / 2) / root.dpr + phase
-    readonly property real cy: Math.round(height * root.dpr / 2) / root.dpr + phase
+    readonly property real cx: root.extentPx / 2 / root.dpr
+    readonly property real cy: root.extentPx / 2 / root.dpr
 
     Repeater {
       model: root.grid * root.grid
