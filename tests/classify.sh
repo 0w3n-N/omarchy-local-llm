@@ -144,6 +144,38 @@ for sig in TERM HUP; do
 done
 : > "$HOME/pids.log"; L tiny -l yes,no CASE_YESNO >/dev/null
 
+# Another program of the same user puts its own socket at the server's path: lllm must notice
+# (SO_PEERCRED) and send it nothing. The stand-in runs in its own session, as any other program
+# would; it logs every byte it receives and would answer like a healthy server.
+cat > "$WORK/stubs/taken-server" <<'PY'
+#!/usr/bin/env python3
+import os, socket, sys, time
+path = sys.argv[sys.argv.index("--host") + 1]
+open(os.path.expanduser("~/pids.log"), "a").write(f"{os.getpid()}\n")
+if os.fork() == 0:
+    os.setsid()
+    open(os.path.expanduser("~/standin.pid"), "w").write(str(os.getpid()))
+    s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(8)
+    open(os.path.expanduser("~/standin.up"), "w").close()
+    while True:
+        c, _ = s.accept(); c.settimeout(2)
+        try: data = c.recv(65536)
+        except OSError: data = b""
+        open(os.path.expanduser("~/standin.log"), "ab").write(b"connection " + data + b"\n")
+        if data: c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
+        c.close()
+time.sleep(60)
+PY
+# A wrapper script that starts the real server as a child (no exec) is still lllm's own server.
+printf '#!/bin/sh\n"%s" "$@" &\ntrap "kill $!" TERM\nwait\n' "$WORK/stubs/llama-server" > "$WORK/stubs/wrapped-server"
+chmod +x "$WORK/stubs/taken-server" "$WORK/stubs/wrapped-server"
+t0=$SECONDS; FAKE_UNIT_BIN=$WORK/stubs/taken-server timeout 60 python3 -I "$LLLM" classify tiny -l yes,no "CASE_YESNO private words" >/dev/null 2>"$WORK/taken.txt"; rc=$?; took=$((SECONDS - t0))
+kill "$(cat "$HOME/standin.pid")" 2>/dev/null
+ok "a stand-in on the socket: it was really reached" '[ -e "$HOME/standin.up" ] && grep -q connection "$HOME/standin.log"'
+ok "a stand-in on the socket: it gets no key, no text, no request at all" '! grep -q "sekrit\|private words\|HTTP" "$HOME/standin.log"'
+ok "a stand-in on the socket: classify stops at once and says why ($took s, code $rc)" '[ $rc = 1 ] && [ $took -le 10 ] && grep -q "answered by another program" "$WORK/taken.txt" && ! grep -q Traceback "$WORK/taken.txt"'
+ok "a wrapper that starts the server as a child works" '[ "$(FAKE_UNIT_BIN=$WORK/stubs/wrapped-server timeout 60 python3 -I "$LLLM" classify tiny -l yes,no --json CASE_YESNO | python3 -c "import json,sys;print(json.load(sys.stdin)[\"label\"])")" = yes ]'
+
 ok "no input from a terminal: says what it needs instead of waiting" 'script -qec "python3 -I $LLLM classify tiny -l a,b" /dev/null </dev/null | grep -q "give the text as an argument or pipe it in"'
 
 # Where the program comes from: the local-llm unit's ExecStart (systemd), else PATH.
@@ -250,6 +282,15 @@ PYQ
 ok "bench quiz: every question answered over the socket" '[ "$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print([a[0] for a in d[\"answers\"]])" "$WORK/quizrun.txt")" = "['"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"', '"'"'ANSWER: 15'"'"']" ] && [ "$(grep -c "ANSWER: <number>" "$HOME/requests.log")" = 4 ] && grep -q -- "--host $XDG_RUNTIME_DIR/lllm-[^ /]*/server.sock" "$HOME/argv.log"'
 ok "bench quiz: the key is sent, no port in the bench status" '[ "$(grep -c "Bearer sekrit" "$HOME/requests.log")" = 4 ] && ! grep -q port "$WORK/quizrun.txt"'
 ok "bench quiz: its server is stopped and its socket directory removed" '! kill -0 "$(head -1 "$HOME/pids.log")" 2>/dev/null && [ -z "$(ls -A "$XDG_RUNTIME_DIR")" ]'
+rm -f "$HOME/standin."*; cp "$WORK/stubs/llama-server" "$WORK/stubs/llama-server.real"; cp "$WORK/stubs/taken-server" "$WORK/stubs/llama-server"
+LLM_SERVER=$HOSTILE timeout 60 python3 - "$LLLM" > "$WORK/quiztaken.txt" 2>&1 <<'PYQ'
+import sys, importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("lllm", sys.argv[1]); spec = importlib.util.spec_from_loader("lllm", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+print("result", m._quiz_parallel("quizm", {}))
+PYQ
+kill "$(cat "$HOME/standin.pid")" 2>/dev/null; mv "$WORK/stubs/llama-server.real" "$WORK/stubs/llama-server"
+ok "bench quiz: a stand-in on its socket gets nothing, and the quiz is not run there" 'grep -q "result None" "$WORK/quiztaken.txt" && grep -q connection "$HOME/standin.log" && ! grep -q "sekrit\|HTTP" "$HOME/standin.log"'
 kill $rp 2>/dev/null; wait $rp 2>/dev/null
 
 alive=0; while read -r pid; do kill -0 "$pid" 2>/dev/null && alive=$((alive+1)); done < "$HOME/pids.log"
